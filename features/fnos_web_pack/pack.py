@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import time
 from enum import Enum
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -15,7 +16,7 @@ from loguru import logger
 from app.client import buildClient
 from app.config.cfg import ConfigItem, cfg, currentOutputFolder
 from app.config.constants import VERSION
-from app.config.paths import EXECUTABLE_DIR
+from app.config.paths import APP_DATA_DIR, EXECUTABLE_DIR
 from app.models.pack import FeaturePack, PackConfig
 from app.models.task import TaskOptions
 from app.services.category_service import Category
@@ -72,6 +73,8 @@ def displayPackageVersion(value: str) -> str:
 
 MAX_BODY = 2 * 1024 * 1024
 MAX_BATCH_URLS = 10000
+DELETED_TASKS_FILE = APP_DATA_DIR / "deleted_tasks.json"
+MAX_DELETED_TASKS = 500
 HIDDEN_CONFIGS = {
     "geometry", "hascompletedoobe", "expandedsettinggroups", "settinggrouporder",
     "recentfolders", "lastoutputfolder",
@@ -354,6 +357,7 @@ class FnosWebPack(FeaturePack):
         self._updates = FnosUpdateService(self._runner)
         self._updates.changed.connect(self._onUpdateChanged)
         self._runtimeStates = {}
+        self._deletedTasks = None
 
     async def activate(self) -> None:
         # FeatureService.register 注入的是 TaskService.add 和 FeatureService.parse 的绑定方法。
@@ -473,10 +477,71 @@ class FnosWebPack(FeaturePack):
             "filePath": self._plan.filePath,
         }
 
+    def _loadDeletedTasks(self) -> list[dict]:
+        if self._deletedTasks is None:
+            try:
+                raw = DELETED_TASKS_FILE.read_text(encoding="utf-8")
+                data = json.loads(raw)
+                self._deletedTasks = data if isinstance(data, list) else []
+            except (OSError, ValueError):
+                self._deletedTasks = []
+        return self._deletedTasks
+
+    def _saveDeletedTasks(self) -> None:
+        try:
+            DELETED_TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            DELETED_TASKS_FILE.write_text(
+                json.dumps(self._deletedTasks or [], ensure_ascii=False), encoding="utf-8",
+            )
+        except OSError as e:
+            logger.debug("保存已删除任务记录失败: {}", repr(e))
+
+    def _recordDeletedTask(self, task, filesDeleted: bool) -> None:
+        try:
+            info = taskToDict(task, self._taskService)
+        except Exception as e:
+            logger.debug("序列化已删除任务失败: {}", repr(e))
+            info = {}
+        record = {
+            "id": info.get("id") or str(getattr(task, "taskId", "")),
+            "name": info.get("name") or getattr(task, "name", ""),
+            "url": info.get("url") or getattr(task, "url", ""),
+            "packId": info.get("packId") or getattr(task, "packId", ""),
+            "size": info.get("size") or 0,
+            "downloaded": info.get("downloaded") or 0,
+            "dir": info.get("dir") or "",
+            "output": info.get("output") or "",
+            "status": info.get("status") or "",
+            "createdAt": info.get("createdAt"),
+            "completedAt": info.get("completedAt"),
+            "category": info.get("category") or "",
+            "filesDeleted": bool(filesDeleted),
+            "deletedAt": int(time.time() * 1000),
+        }
+        tasks = self._loadDeletedTasks()
+        taskId = str(record["id"])
+        tasks[:] = [item for item in tasks if str(item.get("id")) != taskId]
+        tasks.insert(0, record)
+        del tasks[MAX_DELETED_TASKS:]
+        self._saveDeletedTasks()
+
+    def _clearDeletedTasks(self) -> None:
+        self._loadDeletedTasks().clear()
+        self._saveDeletedTasks()
+
+    def _deleteDeletedRecords(self, ids: list[str]) -> None:
+        idSet = {str(item) for item in ids if str(item)}
+        if not idSet:
+            return
+        tasks = self._loadDeletedTasks()
+        tasks[:] = [item for item in tasks if str(item.get("id")) not in idSet]
+        self._saveDeletedTasks()
+
     def _stateSnapshot(self, roots: list[Path], defaultDir: str) -> dict:
         return {
             "version": PACKAGE_VERSION,
             "tasks": [taskToDict(task, self._taskService) for task in self._taskService.tasks],
+            "deletedTasks": self._loadDeletedTasks(),
             "roots": [str(path) for path in roots],
             "defaultDir": defaultDir,
             "update": self._updateStatus(),
@@ -888,6 +953,7 @@ class FnosWebPack(FeaturePack):
                 elif action == "delete":
                     if payload.get("files", False):
                         resolveAuthorized(str(task.outputFolder), authorizedRoots(), writable=True)
+                    self._recordDeletedTask(task, bool(payload.get("files", False)))
                     self._taskService.delete(task, bool(payload.get("files", False)))
                 elif action == "set_category":
                     categoryId = str(payload.get("categoryId", payload.get("category", "")))
@@ -1302,6 +1368,16 @@ class FnosWebPack(FeaturePack):
             return 202, self._updateStatus()
         if method == "POST" and path == "/api/update/apply":
             return 200, {"ok": await self._onUiThread(self._applyUpdate), "message": "正在完成升级并重启"}
+        if method == "POST" and path == "/api/deleted/clear":
+            await self._onUiThread(self._clearDeletedTasks)
+            return 200, {"ok": True}
+        if method == "POST" and path == "/api/deleted/delete":
+            rawIds = payload.get("ids")
+            if rawIds is None:
+                rawIds = [payload.get("id", "")]
+            ids = [str(item) for item in rawIds if str(item)] if isinstance(rawIds, list) else []
+            await self._onUiThread(self._deleteDeletedRecords, ids)
+            return 200, {"ok": True}
         raise ApiError("接口不存在", 404)
 
     async def _handleClient(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

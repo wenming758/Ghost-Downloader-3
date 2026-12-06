@@ -36,7 +36,7 @@ DEFAULT_NODE_LIST_SOURCES = ["https://upd.emule-security.org/nodes.dat"]
 
 
 class ED2kConfig(PackConfig):
-    associateUriSchemes = ConfigItem("ED2k", "AssociateUriSchemes", False, BoolValidator())
+    associateUriSchemes = ConfigItem("ED2k", "AssociateUriSchemes", True, BoolValidator())
     installFolder = ConfigItem("ED2k", "InstallFolder", f"{APP_DATA_DIR}/kelpie", serializer=PathSerializer(APP_DATA_DIR))
     enableKad = ConfigItem("ED2k", "EnableKad", True, BoolValidator())
     enableUpnp = ConfigItem("ED2k", "EnableUPnP", True, BoolValidator())

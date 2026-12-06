@@ -22,7 +22,7 @@ const PAGE_INFO = {
 };
 
 const app = {
-  state: { tasks: [], roots: [], categories: [], packs: [], update: {}, plan: {}, currentSpeed: 0 },
+  state: { tasks: [], deletedTasks: [], roots: [], categories: [], packs: [], update: {}, plan: {}, currentSpeed: 0 },
   page: "tasks",
   taskFilter: "all",
   sortKey: "createdAt",
@@ -217,6 +217,7 @@ async function refreshState(silent = true) {
     const data = await api("/api/state");
     app.state = { ...app.state, ...data };
     app.state.tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    app.state.deletedTasks = Array.isArray(data.deletedTasks) ? data.deletedTasks : [];
     app.state.categories = Array.isArray(data.categories) ? data.categories : [];
     app.state.packs = Array.isArray(data.packs) ? data.packs : [];
     app.stateLoaded = true;
@@ -241,26 +242,61 @@ async function refreshState(silent = true) {
   }
 }
 const DAILY_GREETINGS = [
-  [["🌙", "夜深了，愿你带着好梦轻轻入眠"], ["⭐", "晚安，把星星和好梦都留给你"], ["🐻", "辛苦一天了，抱抱认真生活的自己"], ["🛌", "夜深啦，让疲惫停在今天，好梦相伴"], ["💤", "晚安，愿每一个心愿都在梦里发芽"]],
-  [["🌞", "早上好，愿你今天满眼都是好天气"], ["🌈", "新的一天，把好心情和期待一起装满"], ["🐣", "早安呀，让每一件小事都可可爱爱"], ["🌷", "清晨送朵花，愿你今天轻松又闪亮"], ["☕", "早安，先来一口元气，再出发吧"]],
-  [["☀️", "下午好，愿阳光把烦恼晒得软软的"], ["🍰", "午后加点甜，今天也要开开心心"], ["🐱", "伸个懒腰吧，小猫也在为你加油"], ["🌻", "下午好，愿你忙着的事都有好结果"], ["🧃", "补充一点元气，继续闪闪发光吧"]],
-  [["🌇", "傍晚好，愿晚霞替今天画上彩色句号"], ["🌆", "辛苦啦，放慢脚步看看今天的温柔"], ["🦊", "晚上好，小狐狸把好运送到你身边"], ["🎈", "今天也很棒，给自己一点甜甜的奖励"], ["🌠", "晚上好，愿接下来的时光轻松自在"]],
+  [
+    ["🌙", "夜深了，愿你带着好梦轻轻入眠"], ["⭐", "晚安，把星星和好梦都留给你"], ["🐻", "辛苦一天了，抱抱认真生活的自己"], ["🛌", "夜深啦，让疲惫停在今天，好梦相伴"], ["💤", "晚安，愿每一个心愿都在梦里发芽"],
+    ["🌌", "星河滚烫，你也值得被温柔安放"], ["🦉", "夜再深，也有人和你一样在努力"], ["🍵", "喝口温水，把心事放一放再睡吧"], ["⛅", "把今天的烦恼叠好，放进梦里收起来"], ["📚", "今天辛苦啦，梦里给你发朵小红花"],
+    ["🐑", "数到第三只羊，就该闭眼啦"], ["🎐", "晚风替我道一句，晚安，好梦"], ["🌟", "愿你梦里有光，醒来有盼"], ["🧸", "抱个软软的枕头，做个软软的梦"], ["🌃", "城市睡了，你也该好好歇一歇"],
+    ["🌸", "睡前原谅一切，醒来便是重生"], ["☁️", "把疲惫交给云朵，带着轻松入睡"], ["🐱", "小猫都蜷成团睡了，你也快睡吧"], ["💌", "今夜的祝福，打包寄到你梦里"], ["🍬", "愿你的梦，是草莓味的甜"],
+    ["🦋", "梦里见，想做的事都能成真"], ["🛏️", "躺下吧，全世界都为你静音了"], ["🌠", "许个愿再睡，说不定明天就实现了"], ["🎑", "把今天收进口袋，带着安心入睡"], ["🌙", "月亮会替我守着你，安心睡吧"],
+  ],
+  [
+    ["🌞", "早上好，愿你今天满眼都是好天气"], ["🌈", "新的一天，把好心情和期待一起装满"], ["🐣", "早安呀，让每一件小事都可可爱爱"], ["🌷", "清晨送朵花，愿你今天轻松又闪亮"], ["☕", "早安，先来一口元气，再出发吧"],
+    ["🌻", "向着阳光生长，今天也要加油鸭"], ["🐦", "小鸟都叫你起床啦，早安"], ["🍞", "吃饱饱，今天才能元气满满"], ["🌤️", "今天的天空，好像在对你说加油"], ["💪", "早安，你比昨天的自己更棒一点"],
+    ["🌸", "清晨第一缕光，替我抱抱你"], ["🥛", "喝杯温水，唤醒身体和心情"], ["🌱", "新的一天，从一个微笑开始"], ["🎈", "把烦恼留在昨天，今天轻装上阵"], ["☀️", "太阳出来啦，好运也在路上啦"],
+    ["🍀", "早安，愿今天的小幸运都砸向你"], ["🌊", "元气满满的一天，从现在开始"], ["🧸", "抱抱自己，你已经做得很好啦"], ["🐝", "勤劳的小蜜蜂，早安呀"], ["🌺", "愿你今天，被温柔和好事包围"],
+    ["⭐", "早安，你就是自己的小太阳"], ["🍳", "好好吃早餐，才有底气打怪"], ["🦄", "今天也要做个闪闪发光的人"], ["🌼", "愿你的清晨，有花也有光"], ["🚀", "早安，今天也要一路向前冲呀"],
+  ],
+  [
+    ["☀️", "下午好，愿阳光把烦恼晒得软软的"], ["🍰", "午后加点甜，今天也要开开心心"], ["🐱", "伸个懒腰吧，小猫也在为你加油"], ["🌻", "下午好，愿你忙着的事都有好结果"], ["🧃", "补充一点元气，继续闪闪发光吧"],
+    ["🍵", "来杯下午茶，偷个小小的懒"], ["🌤️", "午后的风，吹走疲惫，留下轻松"], ["🐦", "下午好呀，记得喝口水歇一歇"], ["🍪", "吃块小饼干，给自己一点甜"], ["💪", "再坚持一下，胜利就在前方"],
+    ["🌷", "愿你下午的效率，像开了倍速"], ["🐻", "忙碌的间隙，抱抱辛苦的自己"], ["🍵", "小憩五分钟，战斗力回满"], ["🎈", "下午好，今天的你也很了不起"], ["🌊", "深呼吸，把压力统统呼出去"],
+    ["🍉", "来块西瓜，清凉一下午"], ["🌈", "熬过下午，傍晚的温柔就来啦"], ["📝", "下午好，愿你的方案一次就过"], ["🌻", "低头做事，也要抬头看看光"], ["🧋", "一杯奶茶，治愈整个下午"],
+    ["🍃", "吹吹风，让思绪也跟着轻一轻"], ["🌟", "下午好，愿惊喜在傍晚前抵达"], ["☕", "续杯咖啡，把状态再拉满一点"], ["🎐", "午后的光正好，心情也跟着好"], ["🚲", "活动一下，给身体也充充电"],
+  ],
+  [
+    ["🌇", "傍晚好，愿晚霞替今天画上彩色句号"], ["🌆", "辛苦啦，放慢脚步看看今天的温柔"], ["🦊", "晚上好，小狐狸把好运送到你身边"], ["🎈", "今天也很棒，给自己一点甜甜的奖励"], ["🌠", "晚上好，愿接下来的时光轻松自在"],
+    ["🍜", "辛苦了一天，好好吃顿晚饭吧"], ["🌙", "夜幕降临，愿你被温柔包围"], ["🛋️", "窝进沙发，享受属于自己的夜晚"], ["🍷", "小酌一杯，敬努力的自己"], ["🌃", "晚安之前，先把今天好好收尾"],
+    ["📖", "睡前读几页书，做个有梦的人"], ["🎵", "放点轻音乐，让夜晚慢下来"], ["🌌", "晚上好，愿星河入梦，烦恼消散"], ["🍵", "喝杯热牛奶，暖胃又暖心"], ["🌆", "今天的不开心，就止于此吧"],
+    ["🌸", "晚上好，明天又是崭新的一天"], ["🛏️", "早点休息，把好状态留给明天"], ["🌙", "月亮出来了，替你守着夜晚的安宁"], ["💭", "复盘一下今天，给自己点个赞"], ["🍬", "夜晚是甜的，愿你也是"],
+    ["🧸", "抱个抱枕，卸下一身的疲惫"], ["🌠", "许个愿望，晚安，好梦将至"], ["🌟", "晚上好，你已经很努力了，真的"], ["🎆", "给今天画个圆满的句号吧"], ["🌌", "把今天打包收藏，带着期待入睡"],
+  ],
 ];
-function dailyGreeting(date = new Date()) {
+let lastGreeting = null;
+function greetingSlot(date = new Date()) {
   const hour = date.getHours();
-  const slot = hour < 6 ? 0 : hour < 12 ? 1 : hour < 18 ? 2 : 3;
-  const dayNumber = Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
-  const entries = DAILY_GREETINGS[slot];
-  const [emoji, text] = entries[(dayNumber + slot * 2) % entries.length];
-  const dateLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(date);
-  return { emoji, text, dateLabel, slot };
+  return hour < 6 ? 0 : hour < 12 ? 1 : hour < 18 ? 2 : 3;
 }
-function renderDailyGreeting() {
-  const greeting = dailyGreeting();
-  $("greetingEmoji").textContent = greeting.emoji;
-  $("greetingText").textContent = greeting.text;
-  $("greetingDate").textContent = `${greeting.dateLabel} · 每日问候`;
-  $("dailyGreeting").title = `${greeting.emoji} ${greeting.text}`;
+function pickGreeting(date = new Date(), avoid = null) {
+  const slot = greetingSlot(date);
+  const pool = DAILY_GREETINGS[slot] || [];
+  if (!pool.length) return { emoji: "🌈", text: "愿你今天也被温柔以待", slot };
+  let index = Math.floor(Math.random() * pool.length);
+  if (avoid && avoid.slot === slot && pool.length > 1) {
+    let guard = 0;
+    while (pool[index][1] === avoid.text && guard++ < 20) index = Math.floor(Math.random() * pool.length);
+  }
+  const [emoji, text] = pool[index];
+  return { emoji, text, slot };
+}
+function renderDailyGreeting(forceNew = false) {
+  if (forceNew || !lastGreeting || lastGreeting.slot !== greetingSlot()) {
+    lastGreeting = pickGreeting(new Date(), lastGreeting);
+  }
+  $("greetingEmoji").textContent = lastGreeting.emoji;
+  $("greetingText").textContent = lastGreeting.text;
+  const dateLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date());
+  $("greetingDate").textContent = `${dateLabel} · 每日问候`;
+  $("dailyGreeting").title = `${lastGreeting.emoji} ${lastGreeting.text}`;
 }
 function renderHeader() {
   const speed = app.state.currentSpeed ?? app.state.speed ?? 0;
@@ -293,6 +329,12 @@ function renderLoadError(id, message, retryAction) {
 
 function filteredTasks() {
   const query = $("taskSearch").value.trim().toLowerCase();
+  if (app.taskFilter === "deleted") {
+    return (app.state.deletedTasks || []).filter(item => {
+      if (!query) return true;
+      return [item.name, item.url, item.dir, item.output, item.packId, item.category].some(value => String(value || "").toLowerCase().includes(query));
+    });
+  }
   const tasks = app.state.tasks.filter(task => {
     if (app.taskFilter === "active" && !isActive(task)) return false;
     if (app.taskFilter === "completed" && task.status !== "completed") return false;
@@ -347,8 +389,24 @@ function taskCardHtml(task) {
     <div class="task-card-footer"><span class="task-category">分类：${esc(category)} · 添加于 ${esc(fmtDate(task.createdAt))}</span><div class="task-actions"><button class="btn tiny secondary" type="button" data-task-action="${primary.action}" data-id="${esc(id)}" ${primary.disabled ? "disabled" : ""}>${primary.label}</button><button class="btn tiny danger-soft" type="button" data-task-action="delete" data-id="${esc(id)}">删除</button></div></div>
   </article>`;
 }
+function deletedCardHtml(item) {
+  const id = String(item.id || "");
+  const url = String(item.url || "");
+  const size = Number(item.size) || 0;
+  const downloaded = Number(item.downloaded) || 0;
+  const deletedAt = item.deletedAt ? fmtDate(item.deletedAt) : "—";
+  const createdAt = item.createdAt ? fmtDate(item.createdAt) : "—";
+  return `<article class="task-card card deleted-card" data-deleted-card="${esc(id)}" tabindex="0">
+    <div class="task-head"><span class="file-badge">${taskIcon(item)}</span><div class="task-title-wrap"><h3 class="task-name" title="${esc(item.name)}">${esc(item.name || "未命名任务")}</h3><span class="task-pack">${esc(packName(item.packId))} · ${esc(item.packId || "base")}${item.filesDeleted ? ' · 已删除本地文件' : ' · 本地文件已保留'}</span></div><span class="status-badge deleted">已删除</span></div>
+    <div class="task-metrics"><span>大小 <strong>${esc(fmtBytes(size))}</strong></span><span>已下载 <strong>${esc(fmtBytes(downloaded))}</strong></span><span>保存目录 <strong title="${esc(item.dir)}">${esc(item.dir || "—")}</strong></span></div>
+    <p class="task-path" title="${esc(item.output)}">输出：${esc(item.output || "—")}</p>
+    <div class="deleted-url"><span class="deleted-url-label">下载地址</span><code class="deleted-url-value" title="${esc(url)}">${esc(url || "—")}</code><button class="btn tiny secondary" type="button" data-deleted-copy="${esc(id)}">复制地址</button></div>
+    <div class="task-card-footer"><span class="task-category">添加于 ${esc(createdAt)} · 删除于 ${esc(deletedAt)}</span><div class="task-actions"><button class="btn tiny danger-soft" type="button" data-deleted-remove="${esc(id)}">移除记录</button></div></div>
+  </article>`;
+}
 function renderTasks() {
   const tasks = app.state.tasks;
+  const deleted = app.state.deletedTasks || [];
   const activeCount = tasks.filter(isActive).length;
   const completedCount = tasks.filter(task => task.status === "completed").length;
   $("statAll").textContent = fmtNumber(tasks.length);
@@ -357,14 +415,25 @@ function renderTasks() {
   $("filterAllCount").textContent = fmtNumber(tasks.length);
   $("filterActiveCount").textContent = fmtNumber(activeCount);
   $("filterCompletedCount").textContent = fmtNumber(completedCount);
+  const deletedCountEl = $("filterDeletedCount");
+  if (deletedCountEl) deletedCountEl.textContent = fmtNumber(deleted.length);
   const running = tasks.filter(task => task.status === "running").length;
   $("taskSummary").textContent = app.stateError && !app.stateLoaded ? app.stateError : tasks.length ? `${running} 个下载中，${activeCount} 个活动任务，总速度 ${fmtSpeed(app.state.currentSpeed || 0)}` : "暂无任务，点击“新建任务”开始吧";
+  const isDeletedView = app.taskFilter === "deleted";
   const visible = filteredTasks();
-  $("visibleCount").textContent = `${visible.length} 个任务`;
+  $("visibleCount").textContent = `${visible.length} ${isDeletedView ? "条记录" : "个任务"}`;
   $("selectedCount").textContent = fmtNumber(app.selectedTasks.size);
-  $("bulkBar").classList.toggle("hidden", app.selectedTasks.size === 0);
+  const bulkBar = $("bulkBar");
+  if (bulkBar) bulkBar.classList.toggle("hidden", isDeletedView || app.selectedTasks.size === 0);
+  const selTools = document.querySelector(".selection-tools");
+  if (selTools) selTools.classList.toggle("hidden", isDeletedView);
   let html;
-  if (!visible.length) {
+  if (isDeletedView) {
+    const toolbar = `<div class="deleted-toolbar"><span class="deleted-toolbar-hint">已删除记录里可以查看文件名、保存目录和原始下载地址</span><button class="btn tiny danger-soft" type="button" data-action="clear-deleted" ${deleted.length ? "" : "disabled"}>清空记录</button></div>`;
+    if (!visible.length) {
+      html = `${toolbar}<div class="empty-state"><span class="empty-illustration">🗑</span><h3>暂无已删除记录</h3><p>删除任务后，记录会自动出现在这里，方便回看下载地址</p></div>`;
+    } else html = `${toolbar}${visible.map(deletedCardHtml).join("")}`;
+  } else if (!visible.length) {
     const message = tasks.length ? "没有符合当前筛选或搜索条件的任务" : "点击左侧“新建任务”，粘贴链接即可开始";
     html = `<div class="empty-state"><span class="empty-illustration">↓</span><h3>${tasks.length ? "没有找到任务" : "还没有下载任务"}</h3><p>${esc(message)}</p></div>`;
   } else html = visible.map(taskCardHtml).join("");
@@ -1404,6 +1473,27 @@ async function upgradeNow(button) {
   }
 }
 
+async function clearDeleted(element) {
+  const deleted = app.state.deletedTasks || [];
+  if (!deleted.length) return;
+  const { ok } = await askConfirm({ title: "清空已删除记录", message: `确定清空全部 ${deleted.length} 条已删除记录吗？此操作仅清除记录，不影响本地文件。`, confirmText: "清空", danger: true });
+  if (!ok) return;
+  await guard(element, async () => {
+    await api("/api/deleted/clear", { method: "POST", body: {} });
+    await refreshState(false);
+  }, "已清空已删除记录");
+}
+async function removeDeletedRecord(id, element) {
+  await guard(element, async () => {
+    await api("/api/deleted/delete", { method: "POST", body: { ids: [String(id)] } });
+    await refreshState(false);
+  }, "记录已移除");
+}
+async function copyDeletedUrl(id, element) {
+  const item = (app.state.deletedTasks || []).find(entry => String(entry.id) === String(id));
+  if (!item || !item.url) { toast("没有可复制的下载地址", "error"); return; }
+  await copyText(String(item.url));
+}
 async function handleAction(action, element) {
   switch (action) {
     case "refresh-state": await refreshState(false); break;
@@ -1468,6 +1558,7 @@ async function handleAction(action, element) {
     case "open-update": openDialog("updateDialog"); renderUpdate(); await updateAction("check", element); break;
     case "check-update": await updateAction("check", element); break;
     case "upgrade-now": await upgradeNow(element); break;
+    case "clear-deleted": await clearDeleted(element); break;
     default: break;
   }
 }
@@ -1526,6 +1617,10 @@ function bindEvents() {
     if (runtime) { await runtimeAction(runtime.dataset.runtimeAction, runtime.dataset.id, runtime); return; }
     const folderPath = event.target.closest("[data-folder-path]");
     if (folderPath) { await loadFolders(folderPath.dataset.folderPath); return; }
+    const deletedCopy = event.target.closest("[data-deleted-copy]");
+    if (deletedCopy) { event.stopPropagation(); await copyDeletedUrl(deletedCopy.dataset.deletedCopy, deletedCopy); return; }
+    const deletedRemove = event.target.closest("[data-deleted-remove]");
+    if (deletedRemove) { event.stopPropagation(); await removeDeletedRecord(deletedRemove.dataset.deletedRemove, deletedRemove); return; }
     const actionElement = event.target.closest("[data-action]");
     if (actionElement) { await handleAction(actionElement.dataset.action, actionElement); return; }
     const card = event.target.closest("[data-task-card]");
@@ -1620,7 +1715,7 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
-  renderDailyGreeting();
+  renderDailyGreeting(true);
   renderHeader();
   renderTasks();
   renderUpdate();
@@ -1629,6 +1724,7 @@ async function init() {
   ensureConfig().catch(error => toast(`设置读取失败：${error.message}`, "error"));
   setInterval(() => { if (!document.hidden) refreshState(); }, 1000);
   setInterval(() => { if (!document.hidden) renderDailyGreeting(); }, 60000);
+  setInterval(() => { if (!document.hidden) renderDailyGreeting(true); }, 3600000);
   setInterval(() => {
     if (!document.hidden && app.page === "new" && (app.draft.pending || app.draftPosting)) loadDraft(true);
   }, 700);
