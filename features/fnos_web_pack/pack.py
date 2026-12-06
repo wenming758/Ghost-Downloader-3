@@ -24,11 +24,41 @@ from app.services.plan import Plan, PlanAction
 from app.services.task_draft import TaskDraft
 from app.services.task_service import NameConflictChoice
 from app.services.update_service import UpdateService
-from app.sources import Repo
+from app.sources import Repo, fetchFile
+import app.sources as sourcesModule
 import app.services.update_service as updateModule
 
-# 飞牛版只使用打包者 GitHub，不连接镜像站；主程序启动检测也共用此设置。
+# 飞牛版版本库指向打包者仓库。版本检测走多源（见 FnosUpdateService._fetchVersions），
+# 下载在 GitHub 直连失败时回退 ghproxy 镜像，避免国内网络导致下载卡死。
 updateModule.APP_REPO = Repo("wenming758/Ghost-Downloader-3")
+
+_origFetchReleaseAsset = sourcesModule.fetchReleaseAsset
+
+
+async def _fetchReleaseAssetMirror(repo, tag, asset, outputPath, onProgress=None):
+    try:
+        return await _origFetchReleaseAsset(repo, tag, asset, outputPath, onProgress=onProgress)
+    except Exception as exc:
+        logger.warning("GitHub 直连下载失败，尝试镜像: {}", repr(exc))
+        ghUrl = f"https://github.com/{repo.name}/releases/download/{tag}/{asset}"
+        mirrors = [
+            f"https://ghproxy.monkeyray.net/{ghUrl}",
+            f"https://ghproxy.cxkpro.top/{ghUrl}",
+        ]
+        last = exc
+        for url in mirrors:
+            try:
+                await fetchFile(url, outputPath, onProgress=onProgress)
+                return url
+            except Exception as e2:
+                last = e2
+                logger.debug("镜像下载失败 {}: {}", url, repr(e2))
+        raise last
+
+
+if getattr(updateModule, "fetchReleaseAsset", None) is not _fetchReleaseAssetMirror:
+    updateModule.fetchReleaseAsset = _fetchReleaseAssetMirror
+    sourcesModule.fetchReleaseAsset = _fetchReleaseAssetMirror
 
 
 def packageVersion() -> str:
