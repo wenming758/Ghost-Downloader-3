@@ -1,6 +1,7 @@
 {
   "app": {
-    "version": "4.6.4",
+    "version": "4.6.4.6",
+    "displayVersion": "4.6.4-6",
     "patches": {
       "Windows-x86_64": {
         "from": "4.6.3",
@@ -25,12 +26,6 @@
         "file": "patch-macOS-x86_64-4.6.3-to-4.6.4.hdiff",
         "sha256": "a3bd45fdd63cf2a3b3ddb1c5fb0f18ec7e5bfdd165996d572f11ba5c790c3ef4",
         "size": 5479102
-      },
-      "Linux-x86_64": {
-        "from": "4.6.3",
-        "file": "patch-Linux-x86_64-4.6.3-to-4.6.4.hdiff",
-        "sha256": "89ad1071d9d4158a9fd829760cf12a213df6284b0e645812522aa39370cf048b",
-        "size": 11036818
       },
       "Linux-arm64": {
         "from": "4.6.3",
@@ -67,9 +62,9 @@
         "size": 59877232
       },
       "Linux-x86_64": {
-        "file": "Ghost-Downloader-v4.6.4-Linux-x86_64.tar.xz",
-        "sha256": "c351eaf9ecc45f7fbb58fdd5852c666902b2d0d4cd838315a3f72fe0f4af7601",
-        "size": 62731040
+        "file": "Ghost-Downloader-v4.6.4.6-Linux-x86_64.tar.xz",
+        "sha256": "6ab1d022da9a49872ae8dac41286894c7c1ba638073dc3c6aaf77e29546fef02",
+        "size": 62634204
       },
       "Linux-arm64": {
         "file": "Ghost-Downloader-v4.6.4-Linux-arm64.tar.xz",

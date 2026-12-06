@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#7357df">
+  <title>Ghost-Downloader · 飞牛下载中心</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="loadingBar" class="loading-bar" aria-hidden="true"></div>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <button class="brand" type="button" data-nav="tasks" aria-label="返回下载任务">
+        <span class="brand-logo"><img src="logo.png" alt=""></span>
+        <span><strong>Ghost</strong><small>飞牛下载中心</small></span>
+      </button>
+      <nav class="side-nav">
+        <button class="nav-item active" type="button" data-nav="tasks"><span class="nav-icon purple">↓</span><span>下载任务</span></button>
+        <button class="nav-item" type="button" data-nav="new"><span class="nav-icon orange">＋</span><span>新建任务</span></button>
+        <button class="nav-item" type="button" data-nav="runtimes"><span class="nav-icon green">▣</span><span>运行时</span></button>
+        <button class="nav-item" type="button" data-nav="settings"><span class="nav-icon pink">⚙</span><span>设置</span></button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="side-speed"><span class="pulse-dot"></span><div><small>当前总速度</small><strong id="sideSpeed">0 B/s</strong></div></div>
+        <div class="side-version"><span id="sideVersion">Ghost-Downloader</span><span class="online-dot" title="已连接"></span></div>
+      </div>
+    </aside>
+
+    <div class="main-shell">
+      <header class="topbar">
+        <div class="top-title"><h1 id="pageTitle">下载任务</h1><p id="pageSubtitle">每一份期待，都稳稳下载</p></div>
+        <div id="dailyGreeting" class="daily-greeting" aria-live="polite"><span id="greetingEmoji" class="greeting-emoji" aria-hidden="true">🌈</span><div class="greeting-copy"><strong id="greetingText">新的一天，把好心情和期待一起装满</strong><span id="greetingDate">每日问候</span></div></div>
+        <div class="top-actions">
+          <span id="connectionState" class="connection-state">正在连接</span>
+          <span class="top-speed"><small>总速度</small><strong id="topSpeed">0 B/s</strong></span>
+          <button id="updateBtn" class="btn white" type="button" data-action="open-update"><span>↻</span> 检查更新</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <section class="page-panel active" data-page-panel="tasks">
+          <div class="page-heading">
+            <div><span class="eyebrow">DOWNLOADS</span><h2>我的下载</h2><p id="taskSummary">正在整理任务…</p></div>
+            <div class="heading-actions">
+              <button class="btn secondary" type="button" data-action="start-all">▶ 全部开始</button>
+              <button class="btn secondary" type="button" data-action="pause-all">Ⅱ 全部暂停</button>
+              <button class="btn orange" type="button" data-action="open-plan">◷ 计划任务</button>
+            </div>
+          </div>
+
+          <div class="stat-grid">
+            <article class="stat-card purple-card"><span class="stat-icon">↓</span><div><small>全部任务</small><strong id="statAll">0</strong></div></article>
+            <article class="stat-card blue-card"><span class="stat-icon">⚡</span><div><small>活动任务</small><strong id="statActive">0</strong></div></article>
+            <article class="stat-card green-card"><span class="stat-icon">✓</span><div><small>已完成</small><strong id="statCompleted">0</strong></div></article>
+          </div>
+
+          <section class="card task-controls">
+            <div class="filter-row">
+              <div class="segmented" role="group" aria-label="任务筛选">
+                <button class="active" type="button" data-task-filter="all">全部 <span id="filterAllCount">0</span></button>
+                <button type="button" data-task-filter="active">活动 <span id="filterActiveCount">0</span></button>
+                <button type="button" data-task-filter="completed">完成 <span id="filterCompletedCount">0</span></button>
+              </div>
+              <label class="search-box"><span>⌕</span><input id="taskSearch" type="search" placeholder="搜索名称、链接、目录或 Pack" autocomplete="off"></label>
+            </div>
+            <div class="control-row">
+              <div class="sort-controls"><label for="taskSort">排序</label><select id="taskSort"><option value="createdAt">添加时间</option><option value="completedAt">完成时间</option><option value="name">名称</option><option value="size">大小</option><option value="queue">队列</option></select><button id="sortDirection" class="icon-btn" type="button" data-action="toggle-sort" title="切换升降序" aria-label="当前降序，点击切换">↓</button></div>
+              <div class="rate-controls"><label class="switch-label"><input id="rateEnabled" type="checkbox"><span class="switch"></span><span>限速</span></label><div class="number-suffix"><input id="rateValue" type="number" min="1" max="102400" step="1" value="4096" aria-label="限速值"><span>KB/s</span></div><button class="btn tiny secondary" type="button" data-action="save-rate">应用</button></div>
+            </div>
+            <div class="selection-tools">
+              <div><button class="text-btn" type="button" data-selection="all">全选</button><button class="text-btn" type="button" data-selection="invert">反选</button><button class="text-btn" type="button" data-selection="none">取消选择</button></div>
+              <span id="visibleCount">0 个任务</span>
+            </div>
+          </section>
+
+          <div id="bulkBar" class="bulk-bar hidden">
+            <strong>已选 <span id="selectedCount">0</span> 项</strong>
+            <div><button class="btn tiny white" type="button" data-bulk="move_front">移到最前</button><button class="btn tiny white" type="button" data-bulk="redownload">重新下载</button><button class="btn tiny white" type="button" data-bulk="category">移动分类</button><button class="btn tiny white" type="button" data-bulk="copy">复制链接</button><button class="btn tiny danger-soft" type="button" data-bulk="delete">删除</button></div>
+          </div>
+          <div id="taskList" class="task-list" aria-live="polite"><div class="empty-state"><span class="empty-illustration">↓</span><h3>正在读取任务</h3><p>马上就好…</p></div></div>
+        </section>
+
+        <section class="page-panel" data-page-panel="new">
+          <div class="draft-window card">
+            <div class="draft-header"><div><span class="eyebrow">NEW DOWNLOAD</span><h2>添加任务</h2></div><div class="heading-actions"><button id="batchOpenBtn" class="btn secondary" type="button" data-action="open-batch">▦ 批量添加</button><button id="importOpenBtn" class="btn secondary" type="button" data-action="open-import">⇪ 导入文件</button></div></div>
+            <label class="field-label" for="draftUrls">下载链接</label>
+            <textarea id="draftUrls" class="url-input" rows="5" placeholder="添加多个下载链接时，请确保每行只有一个下载链接" spellcheck="false"></textarea>
+            <div id="draftParseLine" class="parse-line hidden"><span class="spinner"></span><span id="draftParseText">正在解析链接…</span></div>
+            <div class="draft-summary"><div id="draftStats"><span>成功 0</span><span>失败 0</span><span>总大小 0 B</span></div><button id="retryFailedDraftBtn" class="text-btn hidden" type="button" data-action="retry-failed-drafts">重试全部失败</button></div>
+            <div id="draftCards" class="draft-cards"></div>
+
+            <section class="download-settings">
+              <h3>下载设置</h3>
+              <div class="setting-line path-setting"><label for="draftDir">选择下载路径</label><div class="path-input"><input id="draftDir" type="text" placeholder="请选择飞牛授权目录" autocomplete="off"><button class="btn secondary" type="button" data-action="pick-folder" data-target="draftDir" data-reparse="1">位置</button></div></div>
+              <div class="setting-line thread-setting"><label for="draftThreadsRange">预分配线程数</label><output id="draftThreadsValue" for="draftThreadsRange">8</output><input id="draftThreadsRange" type="range" min="1" max="256" value="8"><input id="draftThreads" class="thread-number" type="number" min="1" max="256" value="8" aria-label="预分配线程数数值"></div>
+            </section>
+            <div class="draft-footer"><button id="confirmDraftBtn" class="btn primary big" type="button" data-action="confirm-draft" disabled>↓ 下载</button><button id="laterDraftBtn" class="btn secondary big" type="button" data-action="later-draft" disabled>◷ 稍后下载</button><button id="cancelDraftBtn" class="btn ghost big" type="button" data-action="cancel-draft">取消</button></div>
+          </div>
+        </section>
+
+        <section class="page-panel" data-page-panel="runtimes">
+          <div class="page-heading"><div><span class="eyebrow">RUNTIMES</span><h2>运行时</h2><p>管理下载功能依赖的运行环境</p></div><button class="btn secondary" type="button" data-action="reload-runtimes">↻ 刷新状态</button></div>
+          <div class="notice-card"><span>▣</span><p>仅应用管理的运行时可以删除；安装过程中会自动刷新进度。</p></div>
+          <div id="runtimeList" class="runtime-list"></div>
+        </section>
+
+        <section class="page-panel" data-page-panel="settings">
+          <div class="page-heading"><div><span class="eyebrow">PREFERENCES</span><h2>设置</h2><p>调整下载、网络与功能包选项</p></div><button id="saveConfigBtn" class="btn primary" type="button" data-action="save-config">保存更改 <span id="configDirtyCount" class="button-count hidden">0</span></button></div>
+          <div class="settings-toolbar card"><label class="search-box"><span>⌕</span><input id="settingsSearch" type="search" placeholder="搜索设置组或配置名称" autocomplete="off"></label><span id="settingsHint">更改后请点击保存</span></div>
+          <div id="settingsGroups" class="settings-groups"></div>
+          <section id="categoryManager" class="card category-manager hidden">
+            <div class="section-heading"><div><h3>分类管理</h3><p>按扩展名整理下载文件，目录支持 {default} 变量</p></div><div class="heading-actions"><button class="btn secondary" type="button" data-action="reset-categories">恢复默认</button><button class="btn primary" type="button" data-action="add-category">＋ 添加分类</button></div></div>
+            <div id="categoryList" class="category-list"></div>
+          </section>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" data-action="close-drawer"></div>
+  <aside id="taskDrawer" class="task-drawer" aria-label="任务详情" aria-hidden="true">
+    <div class="drawer-header"><div><span class="eyebrow">TASK DETAIL</span><h2>任务详情</h2></div><button class="close-btn" type="button" data-action="close-drawer" aria-label="关闭">×</button></div>
+    <div id="drawerContent" class="drawer-content"></div>
+  </aside>
+
+  <dialog id="confirmDialog" class="modal small-modal">
+    <div class="modal-header"><div><span id="confirmIcon" class="modal-symbol orange-bg">!</span><h2 id="confirmTitle">请确认</h2></div><button class="close-btn" type="button" data-close="confirmDialog" aria-label="关闭">×</button></div>
+    <div class="modal-body"><p id="confirmMessage" class="confirm-message"></p><div id="confirmExtra"></div></div>
+    <div class="modal-footer"><button class="btn ghost" type="button" data-close="confirmDialog">取消</button><button id="confirmOkBtn" class="btn primary" type="button">确认</button></div>
+  </dialog>
+
+  <dialog id="folderDialog" class="modal folder-modal">
+    <div class="modal-header"><div><h2 id="folderTitle">选择位置</h2><p id="folderSubtitle">仅显示飞牛已授权的位置</p></div><button class="close-btn" type="button" data-close="folderDialog" aria-label="关闭">×</button></div>
+    <div class="modal-body"><div class="folder-path"><button id="folderUpBtn" class="icon-btn" type="button" data-action="folder-up" title="上级目录">↑</button><div><small>当前路径</small><strong id="folderCurrent">授权目录</strong></div></div><div id="folderSelection" class="folder-selection hidden"></div><div id="folderEntries" class="folder-entries"></div></div>
+    <div class="modal-footer"><button class="btn ghost" type="button" data-close="folderDialog">取消</button><button id="folderConfirmBtn" class="btn primary" type="button" data-action="folder-confirm">选择当前目录</button></div>
+  </dialog>
+
+  <dialog id="batchDialog" class="modal">
+    <div class="modal-header"><div><h2>批量添加</h2><p>用一个模板展开多个下载链接</p></div><button class="close-btn" type="button" data-close="batchDialog" aria-label="关闭">×</button></div>
+    <div class="modal-body"><label class="field-label" for="batchTemplate">链接模板</label><textarea id="batchTemplate" rows="4" placeholder="https://example.com/video/[001-100].mp4" spellcheck="false"></textarea><div class="syntax-help"><strong>语法帮助</strong><span><code>[001-100]</code> 补零数字序列</span><span><code>[1-10:2]</code> 指定步长</span><span><code>[a-z]</code> 字母序列</span><span><code>{mp4,mkv}</code> 枚举选项</span></div><button id="batchPreviewBtn" class="btn secondary full" type="button" data-action="preview-batch">生成预览</button><div id="batchPreview" class="batch-preview"></div></div>
+    <div class="modal-footer"><button class="btn ghost" type="button" data-close="batchDialog">取消</button><button id="batchConfirmBtn" class="btn primary" type="button" data-action="confirm-batch" disabled>合并到链接框</button></div>
+  </dialog>
+
+  <dialog id="planDialog" class="modal small-modal">
+    <div class="modal-header"><div><h2>计划任务</h2><p>全部下载完成后执行以下操作</p></div><button class="close-btn" type="button" data-close="planDialog" aria-label="关闭">×</button></div>
+    <div class="modal-body"><label class="field-label" for="planAction">完成后操作</label><select id="planAction"><option value="shutdown">关机</option><option value="restart">重启</option><option value="sleep">睡眠</option><option value="quit">退出 Ghost-Downloader</option><option value="open_file">打开文件</option></select><div id="planFileRow" class="hidden"><label class="field-label" for="planFile">要打开的文件</label><div class="path-input"><input id="planFile" type="text" placeholder="选择授权目录中的文件"><button class="btn secondary" type="button" data-action="pick-plan-file">位置</button></div></div><div class="danger-note">关机、重启、睡眠和退出会影响正在使用此 NAS 的其他服务，设置前需要再次确认。</div></div>
+    <div class="modal-footer"><button id="clearPlanBtn" class="btn danger-soft" type="button" data-action="clear-plan">取消计划</button><span class="spacer"></span><button class="btn ghost" type="button" data-close="planDialog">关闭</button><button id="savePlanBtn" class="btn primary" type="button" data-action="save-plan">保存计划</button></div>
+  </dialog>
+
+  <dialog id="editDialog" class="modal edit-modal">
+    <div class="modal-header"><div><h2 id="editTitle">编辑任务参数</h2><p id="editSubtitle">修改任务选项</p></div><button class="close-btn" type="button" data-close="editDialog" aria-label="关闭">×</button></div>
+    <div id="editBody" class="modal-body edit-body"></div>
+    <div class="modal-footer"><button class="btn ghost" type="button" data-close="editDialog">取消</button><button id="saveEditBtn" class="btn primary" type="button" data-action="save-edit">保存参数</button></div>
+  </dialog>
+
+  <dialog id="categoryDialog" class="modal small-modal">
+    <div class="modal-header"><div><h2 id="categoryDialogTitle">添加分类</h2><p>设置扩展名匹配与下载目录</p></div><button class="close-btn" type="button" data-close="categoryDialog" aria-label="关闭">×</button></div>
+    <div class="modal-body"><input id="categoryId" type="hidden"><label class="field-label" for="categoryName">分类名称</label><input id="categoryName" type="text" placeholder="例如：视频"><label class="field-label" for="categoryIcon">图标</label><select id="categoryIcon"><option value="VIDEO">视频</option><option value="MUSIC">音乐</option><option value="PHOTO">图片</option><option value="CHAT">字幕</option><option value="DOCUMENT">文档</option><option value="ZIP_FOLDER">压缩包</option><option value="APPLICATION">程序</option><option value="HELP">其他</option></select><label class="field-label" for="categoryExtensions">扩展名</label><input id="categoryExtensions" type="text" placeholder="mp4, mkv, avi（用逗号分隔）"><label class="field-label" for="categoryFolder">分类目录</label><div class="path-input"><input id="categoryFolder" type="text" placeholder="{default}/Video"><button class="btn secondary" type="button" data-action="pick-folder" data-target="categoryFolder">位置</button></div><p class="field-help">使用 {default} 代表全局下载目录；留空则不单独设置目录。</p></div>
+    <div class="modal-footer"><button class="btn ghost" type="button" data-close="categoryDialog">取消</button><button id="saveCategoryBtn" class="btn primary" type="button" data-action="save-category">保存分类</button></div>
+  </dialog>
+
+  <dialog id="assignCategoryDialog" class="modal small-modal">
+    <div class="modal-header"><div><h2>移动分类</h2><p>将选中任务移动到指定分类</p></div><button class="close-btn" type="button" data-close="assignCategoryDialog" aria-label="关闭">×</button></div>
+    <div class="modal-body"><label class="field-label" for="assignCategorySelect">目标分类</label><select id="assignCategorySelect"></select></div>
+    <div class="modal-footer"><button class="btn ghost" type="button" data-close="assignCategoryDialog">取消</button><button id="assignCategoryBtn" class="btn primary" type="button" data-action="assign-category">移动</button></div>
+  </dialog>
+
+  <dialog id="updateDialog" class="modal small-modal">
+    <div class="modal-header"><div><h2>程序更新</h2><p>GitHub Release · 应用内升级</p></div><button class="close-btn" type="button" data-close="updateDialog" aria-label="关闭">×</button></div>
+    <div class="modal-body"><div class="update-versions"><div><small>当前版本</small><strong id="currentVersion">—</strong></div><span>→</span><div><small>最新版本</small><strong id="latestVersion">待检测</strong></div></div><div id="updateStatus" class="update-status">点击“检查更新”获取最新版本。</div><div id="updateProgressWrap" class="progress-track hidden"><div id="updateProgress" class="progress-fill"></div></div><p class="update-note">应用更新会覆盖程序并重启服务，无需重新安装 fpk。</p><a class="release-link" href="https://github.com/wenming758/Ghost-Downloader-3/releases" target="_blank" rel="noopener noreferrer">打开 GitHub Releases ↗</a></div>
+    <div class="modal-footer"><button class="btn ghost" type="button" data-close="updateDialog">关闭</button><button id="checkUpdateBtn" class="btn secondary" type="button" data-action="check-update">检查更新</button><button id="downloadUpdateBtn" class="btn primary hidden" type="button" data-action="upgrade-now">立即升级</button></div>
+  </dialog>
+
+  <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <script src="app.js"></script>
+</body>
+</html>

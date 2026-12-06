@@ -1,0 +1,1377 @@
+"""飞牛原生 Web 管理界面，复用 Ghost 的 Engine 与 TaskService。"""
+
+import asyncio
+import base64
+import json
+import math
+import os
+import re
+from enum import Enum
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from loguru import logger
+
+from app.client import buildClient
+from app.config.cfg import ConfigItem, cfg, currentOutputFolder
+from app.config.constants import VERSION
+from app.config.paths import EXECUTABLE_DIR
+from app.models.pack import FeaturePack, PackConfig
+from app.models.task import TaskOptions
+from app.services.category_service import Category
+from app.services.plan import Plan, PlanAction
+from app.services.task_draft import TaskDraft
+from app.services.task_service import NameConflictChoice
+from app.services.update_service import UpdateService
+from app.sources import Repo
+import app.services.update_service as updateModule
+
+# 飞牛版只使用打包者 GitHub，不连接镜像站；主程序启动检测也共用此设置。
+updateModule.APP_REPO = Repo("wenming758/Ghost-Downloader-3")
+
+
+def packageVersion() -> str:
+    candidates = [EXECUTABLE_DIR / "VERSION", Path(os.environ.get("TRIM_APPDEST", "")) / "VERSION"]
+    for versionFile in candidates:
+        try:
+            value = versionFile.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+        except OSError:
+            continue
+    return VERSION
+
+
+# Web 层显示和比较飞牛包修订号，不修改上游内核二进制。
+PACKAGE_VERSION = packageVersion()
+updateModule.VERSION = PACKAGE_VERSION
+
+
+def packageVersionKey(value: str) -> tuple[tuple[int, int, int], int]:
+    match = re.match(r"^\s*v?(\d+(?:\.\d+)*)(?:-(\d+))?", str(value or ""))
+    if not match:
+        return (0, 0, 0), 0
+    numbers = [int(item) for item in match.group(1).split(".")]
+    revision = int(match.group(2) or 0)
+    if len(numbers) > 3:
+        revision = numbers.pop()
+    numbers = (numbers + [0, 0, 0])[:3]
+    return tuple(numbers), revision
+
+
+def isPackageNewer(current: str, latest: str) -> bool:
+    currentBase, currentRevision = packageVersionKey(current)
+    latestBase, latestRevision = packageVersionKey(latest)
+    return latestBase > currentBase or (latestBase == currentBase and latestRevision > currentRevision)
+
+
+def displayPackageVersion(value: str) -> str:
+    text = str(value or "").strip()
+    match = re.match(r"^(\d+\.\d+\.\d+)\.(\d+)$", text)
+    return f"{match.group(1)}-{match.group(2)}" if match else text
+
+MAX_BODY = 2 * 1024 * 1024
+MAX_BATCH_URLS = 10000
+HIDDEN_CONFIGS = {
+    "geometry", "hascompletedoobe", "expandedsettinggroups", "settinggrouporder",
+    "recentfolders", "lastoutputfolder",
+}
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/logo.png": ("logo.png", "image/png"),
+    "/cartoon-background.svg": ("cartoon-background.svg", "image/svg+xml"),
+}
+
+
+class FnosUpdateService(UpdateService):
+    async def _check(self) -> None:
+        await super()._check()
+        info = self._infos.get("app")
+        appData = self._versionsData.get("app", {})
+        rawLatest = str(appData.get("version", ""))
+        if info is None or info.error or not rawLatest:
+            return
+        latest = str(appData.get("displayVersion") or displayPackageVersion(rawLatest))
+        if isPackageNewer(PACKAGE_VERSION, rawLatest):
+            if info.state == updateModule.UpdateState.IDLE:
+                self._emit("app", updateModule.UpdateState.AVAILABLE,
+                           label=f"Ghost Downloader {latest}", latestVersion=latest, error=None)
+            else:
+                self._emit("app", info.state, latestVersion=latest)
+        elif info.state == updateModule.UpdateState.AVAILABLE:
+            self._emit("app", updateModule.UpdateState.IDLE, latestVersion=latest, progress=0, error=None)
+        else:
+            self._emit("app", info.state, latestVersion=latest)
+
+    async def _fetchVersions(self) -> dict | None:
+        data = await super()._fetchVersions()
+        if data is not None:
+            return data
+        client = buildClient(
+            headers={"accept": "application/vnd.github+json"},
+            timeout=15,
+            shouldVerifySsl=True,
+        )
+        try:
+            response = await client.get(
+                "https://api.github.com/repos/wenming758/Ghost-Downloader-3/contents/versions.json?ref=main"
+            )
+            response.raise_for_status()
+            envelope = await response.json()
+            content = envelope.get("content", "") if isinstance(envelope, dict) else ""
+            if not content:
+                return None
+            data = json.loads(base64.b64decode(content).decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception as e:
+            logger.warning("通过 GitHub API 获取更新清单失败: {}", repr(e))
+            return None
+        finally:
+            client.close()
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def jsonValue(value):
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else 0
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Enum):
+        return jsonValue(value.value)
+    if isinstance(value, dict):
+        return {str(key): jsonValue(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [jsonValue(item) for item in value]
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def authorizedRoots() -> list[Path]:
+    result = []
+    seen = set()
+    for variable in ("TRIM_DATA_SHARE_PATHS", "TRIM_DATA_ACCESSIBLE_PATHS"):
+        for raw in os.environ.get(variable, "").split(":"):
+            if not raw.strip():
+                continue
+            try:
+                path = Path(raw).resolve()
+                key = os.path.normcase(str(path))
+                if path.is_dir() and key not in seen:
+                    seen.add(key)
+                    result.append(path)
+            except OSError:
+                continue
+    return result
+
+
+def containedBy(path: Path, roots: list[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def resolveAuthorized(raw: str, roots: list[Path], writable: bool = False) -> Path:
+    if not raw or not Path(raw).is_absolute():
+        raise ApiError("请选择飞牛已授权的文件夹")
+    try:
+        path = Path(raw).resolve()
+    except OSError as e:
+        raise ApiError(f"目录无效：{e}") from e
+    if not containedBy(path, roots):
+        raise ApiError("该目录未授权，请在应用设置的“可访问文件”中添加", 403)
+    if not path.is_dir():
+        raise ApiError("目录不存在或不是文件夹")
+    if writable and not os.access(path, os.W_OK):
+        raise ApiError("应用没有该目录的写入权限，请检查读写授权", 403)
+    return path
+
+
+def resolveAuthorizedDestination(raw: str, roots: list[Path]) -> Path:
+    """校验可尚未创建的目录，并检查其最近现有父目录可写。"""
+    if not raw or not Path(raw).is_absolute():
+        raise ApiError("请选择飞牛已授权的文件夹")
+    try:
+        path = Path(raw).resolve()
+    except OSError as e:
+        raise ApiError(f"目录无效：{e}") from e
+    if not containedBy(path, roots):
+        raise ApiError("该目录未授权，请在应用设置的“可访问文件”中添加", 403)
+    if path.exists():
+        return resolveAuthorized(str(path), roots, writable=True)
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if not parent.is_dir() or not containedBy(parent, roots):
+        raise ApiError("目录不存在或不是文件夹")
+    if not os.access(parent, os.W_OK):
+        raise ApiError("应用没有该目录的写入权限，请检查读写授权", 403)
+    return path
+
+
+def resolveAuthorizedFile(raw: str, roots: list[Path]) -> Path:
+    if not raw or not Path(raw).is_absolute():
+        raise ApiError("请选择飞牛已授权的文件")
+    try:
+        path = Path(raw).resolve()
+    except OSError as e:
+        raise ApiError(f"文件无效：{e}") from e
+    if not containedBy(path, roots):
+        raise ApiError("该文件未授权，请在应用设置的“可访问文件”中添加", 403)
+    if not path.is_file():
+        raise ApiError("文件不存在或不是普通文件")
+    return path
+
+
+def toInt(value, message: str) -> int:
+    if isinstance(value, bool):
+        raise ApiError(message)
+    try:
+        return int(value)
+    except (TypeError, ValueError) as e:
+        raise ApiError(message) from e
+
+
+def statusName(status) -> str:
+    return str(getattr(status, "name", status)).lower()
+
+
+def taskFilesToDict(task) -> list[dict]:
+    return [
+        {
+            "index": file.index,
+            "path": str(task.toDisplayPath(file)),
+            "size": max(0, file.size),
+            "selected": bool(file.selected),
+            "downloaded": max(0, file.downloadedBytes),
+            "completed": bool(file.completed),
+        }
+        for file in task.files or []
+    ]
+
+
+def taskStepsToDict(task) -> list[dict]:
+    return [
+        {
+            "id": step.stepId,
+            "index": step.stepIndex,
+            "fileIndex": step.fileIndex,
+            "status": statusName(step.status),
+            "progress": round(step.progress, 2),
+            "downloaded": max(0, step.receivedBytes),
+            "speed": max(0, step.speed),
+            "error": str(step.error) if step.error else "",
+            "canPause": bool(step.canPause),
+        }
+        for step in task.steps
+    ]
+
+
+def taskToDict(task, taskService=None) -> dict:
+    progress, speed, downloaded = task.currentSnapshot()
+    error = task.lastError
+    queuePosition = 0
+    checksumProgress = None
+    if taskService is not None:
+        waitingOrder = taskService.waitingOrder()
+        if task.taskId in waitingOrder:
+            queuePosition = waitingOrder.index(task.taskId) + 1
+        checksumProgress = taskService.checksumProgress(task)
+    return {
+        "id": task.taskId,
+        "name": task.name,
+        "url": task.url,
+        "packId": task.packId,
+        "status": statusName(task.status),
+        "progress": round(progress, 2),
+        "speed": speed,
+        "downloaded": downloaded,
+        "size": max(0, task.fileSize),
+        "dir": str(task.outputFolder),
+        "output": task.outputPath,
+        "error": str(error) if error else "",
+        "canPause": task.canPause,
+        "createdAt": task.createdAt,
+        "completedAt": task.completedAt,
+        "category": task.category or "",
+        "canEdit": bool(task.canEdit),
+        "canSeed": bool(task.canSeed),
+        "isSeeding": bool(task.isSeeding),
+        "shouldSeed": bool(task.shouldSeed),
+        "hasOutputFile": bool(task.hasOutputFile),
+        "files": taskFilesToDict(task),
+        "steps": taskStepsToDict(task),
+        "checksumProgress": checksumProgress,
+        "queuePosition": queuePosition,
+    }
+
+
+def m3u8DraftFields(task) -> dict:
+    if str(task.packId).lower() != "m3u8":
+        return {}
+    try:
+        from m3u8_pack.android import draftFields
+        return jsonValue(draftFields(task))
+    except Exception as e:
+        logger.debug("读取 M3U8 Web 选项失败: {}", repr(e))
+        return {}
+
+
+def categoryToDict(category: Category) -> dict:
+    return {
+        "categoryId": category.categoryId,
+        "id": category.categoryId,
+        "name": str(category.name),
+        "icon": str(category.icon),
+        "extensions": list(category.extensions),
+        "folder": category.folder or "",
+    }
+
+
+class FnosWebPack(FeaturePack):
+    packId = "fnos_web"
+
+    def __init__(self, services):
+        super().__init__(services)
+        self._runner = services.coroutineRunner
+        self._speedMeter = services.speedMeter
+        self._taskService = None
+        self._featureService = None
+        self._draft = None
+        self._draftBaseOptions = {}
+        self._plan = None
+        self._planConnected = False
+        self._server = None
+        self._webDir = Path(__file__).parent / "web"
+        self._updates = FnosUpdateService(self._runner)
+        self._updates.changed.connect(self._onUpdateChanged)
+        self._runtimeStates = {}
+
+    async def activate(self) -> None:
+        # FeatureService.register 注入的是 TaskService.add 和 FeatureService.parse 的绑定方法。
+        self._taskService = self.addTask.__self__
+        self._featureService = self.parse.__self__
+        await self._onUiThread(self._createDraft)
+        if self._plan is None:
+            self._plan = Plan(allCompleted=lambda: self._taskService.runningCount() == 0)
+        if not self._planConnected:
+            self._taskService.tasksAllCompleted.connect(self._plan.trigger)
+            self._planConnected = True
+        try:
+            port = int(os.environ.get("TRIM_SERVICE_PORT", "18090"))
+        except ValueError:
+            port = 18090
+        self._server = await asyncio.start_server(
+            self._handleClient, "0.0.0.0", port, limit=65536,
+        )
+        logger.info("飞牛原生 Web 界面已监听端口 {}", port)
+        if cfg.shouldCheckUpdateAtStartup.value:
+            self._updates.check()
+
+    def _createDraft(self):
+        if self._draft is None:
+            self._draft = TaskDraft(
+                self._runner,
+                self._featureService,
+                lambda task, autoStart: self._taskService.add(
+                    task, autoStart, NameConflictChoice.KEEP_BOTH,
+                ),
+            )
+        return self._draft
+
+    async def deactivate(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        if self._planConnected:
+            self._taskService.tasksAllCompleted.disconnect(self._plan.trigger)
+            self._planConnected = False
+        self._updates.changed.disconnect(self._onUpdateChanged)
+
+    async def _onUiThread(self, function, *args):
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        def invoke():
+            try:
+                result = function(*args)
+            except Exception as e:
+                loop.call_soon_threadsafe(future.set_exception, e)
+            else:
+                loop.call_soon_threadsafe(future.set_result, result)
+
+        self._runner.post(invoke)
+        return await future
+
+    def _onUpdateChanged(self, info) -> None:
+        if info.targetId != "app":
+            return
+        self._updateInfo = info
+
+    def _updateStatus(self) -> dict:
+        info = getattr(self, "_updateInfo", None)
+        remoteApp = self._updates._versionsData.get("app", {})
+        latest = (info.latestVersion if info else "") or str(
+            remoteApp.get("displayVersion") or displayPackageVersion(remoteApp.get("version", ""))
+        )
+        return {
+            "current": PACKAGE_VERSION,
+            "latest": latest,
+            "checked": bool(self._updates._versionsData),
+            "state": info.state.name.lower() if info else "idle",
+            "progress": info.progress if info else 0,
+            "error": str(info.error) if info and info.error else "",
+            "hasUpdate": bool(latest) and isPackageNewer(PACKAGE_VERSION, latest),
+            "canSelfUpdate": self._updates.canSelfUpdate(),
+            "source": "https://github.com/wenming758/Ghost-Downloader-3/releases",
+        }
+
+    def _categoriesData(self) -> list[dict]:
+        return [
+            categoryToDict(category)
+            for category in self._featureService._categoryService.categories()
+        ]
+
+    def _packsData(self) -> list[dict]:
+        result = []
+        for pack in self._featureService.packs:
+            fileTypes = [
+                {
+                    "extensions": [str(extension) for extension in fileType.extensions],
+                    "displayName": str(fileType.displayName),
+                    "mimeType": str(fileType.mimeType),
+                    "icon": str(fileType.icon),
+                }
+                for fileType in pack.fileTypes()
+            ]
+            pages = [
+                {"id": page.__name__, "title": str(getattr(page, "title", ""))}
+                for page in pack.pages()
+            ]
+            result.append({
+                "id": pack.packId,
+                "capturedLinks": str(pack.capturedLinks or ""),
+                "fileTypes": fileTypes,
+                "pages": pages,
+            })
+        return result
+
+    def _planData(self) -> dict:
+        if self._plan is None or self._plan.action is None:
+            return {"action": "", "filePath": ""}
+        return {
+            "action": self._plan.action.name.lower(),
+            "filePath": self._plan.filePath,
+        }
+
+    def _stateSnapshot(self, roots: list[Path], defaultDir: str) -> dict:
+        return {
+            "version": PACKAGE_VERSION,
+            "tasks": [taskToDict(task, self._taskService) for task in self._taskService.tasks],
+            "roots": [str(path) for path in roots],
+            "defaultDir": defaultDir,
+            "update": self._updateStatus(),
+            "currentSpeed": self._speedMeter.currentSpeed,
+            "speed": self._speedMeter.currentSpeed,
+            "runningCount": self._taskService.runningCount(),
+            "waitingOrder": self._taskService.waitingOrder(),
+            "categories": self._categoriesData(),
+            "packs": self._packsData(),
+            "plan": self._planData(),
+        }
+
+    async def _state(self) -> dict:
+        roots = authorizedRoots()
+        try:
+            defaultDir = str(resolveAuthorized(str(currentOutputFolder()), roots))
+        except ApiError:
+            defaultDir = str(roots[0]) if roots else ""
+        return await self._onUiThread(self._stateSnapshot, roots, defaultDir)
+
+    def _folderListing(self, raw: str, includeFiles: bool = False) -> dict:
+        roots = authorizedRoots()
+        if not raw:
+            entries = [
+                {"name": path.name or str(path), "path": str(path), "root": True}
+                for path in roots
+            ]
+            return {
+                "current": "", "parent": "", "roots": [str(p) for p in roots],
+                "entries": entries, "files": [],
+            }
+        current = resolveAuthorized(raw, roots)
+        entries = []
+        files = []
+        for child in sorted(current.iterdir(), key=lambda p: p.name.lower()):
+            try:
+                resolved = child.resolve()
+                if not containedBy(resolved, roots):
+                    continue
+                if child.is_dir():
+                    entries.append({"name": child.name, "path": str(resolved), "root": False})
+                elif includeFiles and child.is_file():
+                    files.append({
+                        "name": child.name,
+                        "path": str(resolved),
+                        "size": resolved.stat().st_size,
+                    })
+            except OSError:
+                continue
+        parent = ""
+        if current not in roots:
+            candidate = str(current.parent)
+            if containedBy(current.parent, roots):
+                parent = candidate
+        return {
+            "current": str(current),
+            "parent": parent,
+            "roots": [str(p) for p in roots],
+            "entries": entries,
+            "files": files,
+        }
+
+    def _defaultOutputFolder(self) -> Path:
+        roots = authorizedRoots()
+        try:
+            return resolveAuthorized(str(currentOutputFolder()), roots, writable=True)
+        except ApiError:
+            if not roots:
+                raise
+            return resolveAuthorized(str(roots[0]), roots, writable=True)
+
+    def _draftOptions(self, payload: dict) -> dict:
+        rawFolder = str(payload.get("dir", payload.get("outputFolder", "")) or "").strip()
+        folder = resolveAuthorized(rawFolder, authorizedRoots(), writable=True) if rawFolder else self._defaultOutputFolder()
+        options = {"outputFolder": folder}
+        if "subworkerCount" in payload:
+            count = toInt(payload["subworkerCount"], "预分配线程数无效")
+            minimum, maximum = cfg.preBlockNum.range
+            if not minimum <= count <= maximum:
+                raise ApiError(f"预分配线程数应在 {minimum} 到 {maximum} 之间")
+            options["subworkerCount"] = count
+        return options
+
+    def _validateTaskDestination(self, task) -> None:
+        _, folder = self._featureService._categoryService.outputFolderOf(task)
+        resolveAuthorizedDestination(str(folder), authorizedRoots())
+
+    def _cardsData(self, task, edit: bool = False) -> dict:
+        factory = self._featureService.editCards if edit else self._featureService.optionCards
+        cards = factory(task, None)
+        classes = []
+        options = {}
+        try:
+            for card in cards:
+                classes.append(type(card).__name__)
+                cardOptions = card.options()
+                if isinstance(cardOptions, dict):
+                    options.update(cardOptions)
+        finally:
+            for card in cards:
+                card.deleteLater()
+        return {"classes": classes, "options": jsonValue(options)}
+
+    def _draftTaskData(self, task) -> dict:
+        result = taskToDict(task, self._taskService)
+        cards = self._cardsData(task)
+        result["options"] = cards["options"]
+        result["optionCards"] = cards["classes"]
+        result["draftFields"] = m3u8DraftFields(task)
+        return result
+
+    def _draftData(self) -> dict:
+        items = []
+        for item in self._draft.items():
+            items.append({
+                "url": item.url,
+                "pending": bool(item.parseId),
+                "error": str(item.error) if item.error else "",
+                "task": self._draftTaskData(item.task) if item.task is not None else None,
+            })
+        return {
+            "items": items,
+            "baseOptions": jsonValue(self._draftBaseOptions),
+            "canConfirm": self._draft.canConfirm(),
+            "pending": any(item.parseId for item in self._draft.items()),
+        }
+
+    async def _getDraft(self) -> dict:
+        return await self._onUiThread(self._draftData)
+
+    def _urlsFromPayload(self, payload: dict) -> list[str]:
+        rawUrls = payload.get("urls", [])
+        if isinstance(rawUrls, str):
+            candidates = rawUrls.splitlines()
+        elif isinstance(rawUrls, list):
+            candidates = rawUrls
+        else:
+            raise ApiError("urls 必须是数组或文本")
+        text = payload.get("text", "")
+        if not isinstance(text, str):
+            raise ApiError("text 必须是文本")
+        candidates = [*candidates, *text.splitlines()]
+        result = []
+        seen = set()
+        for raw in candidates:
+            if not isinstance(raw, str):
+                raise ApiError("下载链接必须是文本")
+            url = raw.strip()
+            if not url:
+                continue
+            if len(url) > 32768:
+                raise ApiError("下载链接过长")
+            if url not in seen:
+                seen.add(url)
+                result.append(url)
+        if len(result) > MAX_BATCH_URLS:
+            raise ApiError(f"一次最多添加 {MAX_BATCH_URLS} 个链接")
+        return result
+
+    async def _setDraftUrls(self, payload: dict) -> dict:
+        urls = self._urlsFromPayload(payload)
+        options = self._draftOptions(payload)
+
+        def apply():
+            self._draftBaseOptions = options
+            self._draft.setBaseOptions(options)
+            self._draft.setUrls(urls)
+            return self._draftData()
+
+        return await self._onUiThread(apply)
+
+    async def _editDraftItem(self, payload: dict) -> dict:
+        url = str(payload.get("url", "")).strip()
+        if not url:
+            raise ApiError("请指定要编辑的草稿 URL")
+        options = payload.get("options", {})
+        if not isinstance(options, dict):
+            raise ApiError("options 必须是对象")
+        options = dict(options)
+        rawFolder = options.get("outputFolder", options.get("dir"))
+        if rawFolder is not None:
+            options.pop("dir", None)
+            options["outputFolder"] = resolveAuthorized(
+                str(rawFolder), authorizedRoots(), writable=True,
+            )
+        selected = None
+        if "selectedIndexes" in payload:
+            rawSelected = payload["selectedIndexes"]
+            if not isinstance(rawSelected, (list, tuple, set)):
+                raise ApiError("selectedIndexes 必须是数组")
+            try:
+                selected = {int(index) for index in rawSelected}
+            except (TypeError, ValueError) as e:
+                raise ApiError("selectedIndexes 必须是整数数组") from e
+        timeRange = payload.get("timeRange", options.pop("timeRange", None))
+        hasTimeRange = (
+            timeRange is not None or "startTime" in payload or "endTime" in payload
+            or "startTime" in options or "endTime" in options
+        )
+        if isinstance(timeRange, dict):
+            startTime = timeRange.get("startTime", 0)
+            endTime = timeRange.get("endTime", 0)
+        elif isinstance(timeRange, (list, tuple)) and len(timeRange) == 2:
+            startTime, endTime = timeRange
+        else:
+            startTime = payload.get("startTime", options.pop("startTime", 0))
+            endTime = payload.get("endTime", options.pop("endTime", 0))
+        if hasTimeRange:
+            startTime = toInt(startTime, "裁剪开始时间无效")
+            endTime = toInt(endTime, "裁剪结束时间无效")
+        categoryProvided = "category" in payload or "categoryId" in payload
+        category = payload.get("category", payload.get("categoryId"))
+        if category is not None:
+            category = str(category)
+
+        def apply():
+            item = self._draft.itemByUrl(url)
+            if item is None:
+                raise ApiError("草稿不存在", 404)
+            if item.task is None:
+                raise ApiError("草稿尚未解析完成", 409)
+
+            def mutate(task):
+                if "name" in payload:
+                    task.setName(str(payload["name"]))
+                if selected is not None:
+                    task.setSelection(selected)
+                if options:
+                    task.setOptions(options)
+                if hasTimeRange:
+                    setter = getattr(task, "setTimeRange", None)
+                    if not callable(setter):
+                        raise ApiError("该任务不支持时间范围裁剪")
+                    setter(startTime, endTime)
+
+            self._draft.update(url, mutate)
+            if categoryProvided:
+                self._draft.setUrlCategory(url, category)
+            return self._draftData()
+
+        return await self._onUiThread(apply)
+
+    async def _refreshDraft(self, payload: dict) -> dict:
+        url = str(payload.get("url", "")).strip()
+
+        def apply():
+            if url:
+                if self._draft.itemByUrl(url) is None:
+                    raise ApiError("草稿不存在", 404)
+                self._draft.refresh(url)
+            else:
+                self._draft.refreshFailed()
+            return self._draftData()
+
+        return await self._onUiThread(apply)
+
+    async def _confirmDraft(self, payload: dict) -> dict:
+        autoStart = payload.get("autoStart", True)
+        if not isinstance(autoStart, bool):
+            raise ApiError("autoStart 必须是布尔值")
+
+        def apply():
+            if not self._draft.canConfirm():
+                raise ApiError("没有可确认的解析任务")
+            roots = authorizedRoots()
+            for item in self._draft.items():
+                if item.task is not None:
+                    resolveAuthorized(str(item.task.outputFolder), roots, writable=True)
+                    self._validateTaskDestination(item.task)
+            taskIds = [item.task.taskId for item in self._draft.items() if item.task is not None]
+            self._draft.confirm(autoStart=autoStart)
+            result = self._draftData()
+            result.update({"ok": True, "addedTaskIds": taskIds})
+            return result
+
+        return await self._onUiThread(apply)
+
+    async def _clearDraft(self) -> dict:
+        def apply():
+            self._draft.clear()
+            self._draftBaseOptions = {}
+            return self._draftData()
+
+        return await self._onUiThread(apply)
+
+    async def _importDraft(self, payload: dict) -> dict:
+        paths = payload.get("paths")
+        if not isinstance(paths, list) or not paths:
+            raise ApiError("请选择要导入的文件")
+        fileTypes = await self._onUiThread(self._featureService.fileTypes)
+        extensions = {
+            str(extension).lower() if str(extension).startswith(".") else "." + str(extension).lower()
+            for fileType in fileTypes
+            for extension in fileType.extensions
+            if str(extension)
+        }
+        roots = authorizedRoots()
+        uris = []
+        for raw in paths:
+            path = resolveAuthorizedFile(str(raw), roots)
+            if not any(path.name.lower().endswith(extension) for extension in extensions):
+                raise ApiError(f"不支持导入该文件类型：{path.name}")
+            uris.append(path.as_uri())
+        baseOptions = self._draftBaseOptions or self._draftOptions({})
+
+        def apply():
+            self._draftBaseOptions = dict(baseOptions)
+            self._draft.setBaseOptions(baseOptions)
+            self._draft.setUrls([*self._draft.urls(), *uris])
+            return self._draftData()
+
+        return await self._onUiThread(apply)
+
+    async def _batch(self, payload: dict) -> dict:
+        template = payload.get("template", payload.get("text", ""))
+        if not isinstance(template, str) or not template.strip():
+            raise ApiError("请输入批量链接模板")
+        from app.view.dialogs.batch_url import expandTemplate
+        urls = expandTemplate(template.strip())
+        if len(urls) > MAX_BATCH_URLS:
+            raise ApiError(f"批量模板最多展开 {MAX_BATCH_URLS} 个链接")
+        return {"urls": urls, "count": len(urls)}
+
+    async def _addTask(self, payload: dict) -> dict:
+        url = str(payload.get("url", "")).strip()
+        if not url or len(url) > 32768:
+            raise ApiError("请输入有效的下载链接")
+        folder = resolveAuthorized(str(payload.get("dir", "")), authorizedRoots(), writable=True)
+        options = TaskOptions(url=url, outputFolder=folder)
+        try:
+            task = await self._featureService.parse(options)
+        except Exception as e:
+            raise ApiError(f"链接解析失败：{e}") from e
+        name = str(payload.get("name", "")).strip()
+        if name:
+            await self._onUiThread(task.setName, name)
+
+        def add():
+            self._validateTaskDestination(task)
+            return self._taskService.add(task, True, NameConflictChoice.KEEP_BOTH)
+
+        added = await self._onUiThread(add)
+        if not added:
+            raise ApiError("任务未能添加，请查看应用日志")
+        return {"ok": True, "task": await self._onUiThread(taskToDict, task, self._taskService)}
+
+    def _taskDetail(self, taskId: str) -> dict:
+        task = self._taskService.taskById(taskId)
+        if task is None:
+            raise ApiError("任务不存在或已删除", 404)
+        data = taskToDict(task, self._taskService)
+        optionData = self._cardsData(task)
+        editData = self._cardsData(task, edit=True)
+        data.update({
+            "options": optionData["options"],
+            "optionCards": optionData["classes"],
+            "editOptions": editData["options"],
+            "editCards": editData["classes"],
+            "draftFields": m3u8DraftFields(task),
+        })
+        return {"task": data, "raw": jsonValue(task.toDict())}
+
+    async def _taskAction(self, payload: dict) -> dict:
+        action = str(payload.get("action", ""))
+        rawIds = payload.get("ids")
+        if rawIds is None:
+            rawIds = [payload.get("id", "")]
+        if not isinstance(rawIds, list):
+            raise ApiError("ids 必须是数组")
+        taskIds = list(dict.fromkeys(str(taskId) for taskId in rawIds if str(taskId)))
+        selected = None
+        if action == "update_selection":
+            rawSelected = payload.get("selectedIndexes")
+            if not isinstance(rawSelected, (list, tuple, set)):
+                raise ApiError("selectedIndexes 必须是数组")
+            try:
+                selected = {int(index) for index in rawSelected}
+            except (TypeError, ValueError) as e:
+                raise ApiError("selectedIndexes 必须是整数数组") from e
+        algorithm = str(payload.get("algorithm", "")).strip().lower()
+        if action == "start_checksum" and not algorithm:
+            raise ApiError("请选择校验算法")
+
+        def perform():
+            if action == "pause_all":
+                self._taskService.pauseAll()
+                return True
+            if action == "start_all":
+                self._taskService.startAll()
+                return True
+            if not taskIds:
+                raise ApiError("请指定任务")
+            if action == "move_front":
+                self._taskService.moveToFront(taskIds)
+                return True
+            tasks = []
+            for taskId in taskIds:
+                task = self._taskService.taskById(taskId)
+                if task is None:
+                    raise ApiError(f"任务不存在或已删除：{taskId}", 404)
+                tasks.append(task)
+            for task in tasks:
+                if action == "pause":
+                    self._taskService.pause(task)
+                elif action == "resume":
+                    self._taskService.start(task)
+                elif action == "redownload":
+                    self._taskService.redownload(task)
+                elif action == "delete":
+                    if payload.get("files", False):
+                        resolveAuthorized(str(task.outputFolder), authorizedRoots(), writable=True)
+                    self._taskService.delete(task, bool(payload.get("files", False)))
+                elif action == "set_category":
+                    categoryId = str(payload.get("categoryId", payload.get("category", "")))
+                    self._taskService.setCategory(task, categoryId)
+                elif action == "update_selection":
+                    self._taskService.updateSelection(task, selected)
+                elif action == "start_seeding":
+                    self._taskService.startSeeding(task)
+                elif action == "stop_seeding":
+                    self._taskService.stopSeeding(task)
+                elif action == "start_checksum":
+                    self._taskService.startChecksum(task, algorithm)
+                elif action == "cancel_checksum":
+                    self._taskService.cancelChecksum(task)
+                elif action == "terminate_live":
+                    mainStep = getattr(task, "mainStep", None)
+                    terminate = getattr(mainStep, "terminate", None)
+                    if callable(terminate):
+                        terminate()
+                else:
+                    raise ApiError("不支持的任务操作")
+            return True
+
+        await self._onUiThread(perform)
+        return {"ok": True}
+
+    async def _editTask(self, payload: dict) -> dict:
+        taskId = str(payload.get("id", ""))
+        if not taskId:
+            raise ApiError("请指定任务")
+        options = payload.get("options")
+        if options is None:
+            options = {key: value for key, value in payload.items() if key != "id"}
+        if not isinstance(options, dict):
+            raise ApiError("options 必须是对象")
+        options = dict(options)
+        if "dir" in options and "outputFolder" not in options:
+            options["outputFolder"] = options.pop("dir")
+        if "outputFolder" in options:
+            options["outputFolder"] = resolveAuthorized(
+                str(options["outputFolder"]), authorizedRoots(), writable=True,
+            )
+        newUrl = str(options.pop("url", "") or "").strip()
+        if len(newUrl) > 32768:
+            raise ApiError("下载链接过长")
+
+        def findTask():
+            task = self._taskService.taskById(taskId)
+            if task is None:
+                raise ApiError("任务不存在或已删除", 404)
+            return task, task.url
+
+        task, currentUrl = await self._onUiThread(findTask)
+        newTask = None
+        if newUrl and newUrl != currentUrl:
+            try:
+                newTask = await self._featureService.parse(
+                    TaskOptions.fromOptions({**options, "url": newUrl}),
+                )
+            except Exception as e:
+                raise ApiError(f"链接解析失败：{e}") from e
+
+        def edit():
+            if newTask is None:
+                self._taskService.edit(task, options)
+            else:
+                self._taskService.edit(task, options, newTask)
+
+        await self._onUiThread(edit)
+        return {"ok": True}
+
+    def _configItemMap(self) -> dict[str, ConfigItem]:
+        result = {}
+        for cls in type(cfg).__mro__:
+            for attrName, item in vars(cls).items():
+                if isinstance(item, ConfigItem) and attrName not in result:
+                    result[attrName] = item
+        existing = set(map(id, result.values()))
+        for item in PackConfig._items.values():
+            if id(item) not in existing:
+                result[item.key] = item
+                existing.add(id(item))
+        return result
+
+    def _isVisibleConfig(self, attrName: str, item: ConfigItem) -> bool:
+        return (
+            attrName.casefold() not in HIDDEN_CONFIGS
+            and str(item.name).casefold() not in HIDDEN_CONFIGS
+        )
+
+    def _configType(self, item: ConfigItem, value) -> str:
+        serializer = getattr(item, "serializer", None)
+        if type(serializer).__name__ == "PathSerializer" or isinstance(value, Path):
+            return "path"
+        if getattr(item, "options", None) is not None:
+            return "enum"
+        if getattr(item, "range", None) is not None:
+            return "range"
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, int):
+            return "int"
+        if isinstance(value, float):
+            return "float"
+        if isinstance(value, list):
+            return "list"
+        if isinstance(value, dict):
+            return "dict"
+        return "string"
+
+    def _configData(self) -> dict:
+        items = []
+        for attrName, item in self._configItemMap().items():
+            if not self._isVisibleConfig(attrName, item):
+                continue
+            value = item.value
+            options = getattr(item, "options", None)
+            rangeValue = getattr(item, "range", None)
+            items.append({
+                "key": str(item.key),
+                "group": str(item.group),
+                "name": str(item.name),
+                "value": jsonValue(value),
+                "type": self._configType(item, value),
+                "default": jsonValue(getattr(item, "defaultValue", value)),
+                "options": jsonValue(list(options)) if options is not None else [],
+                "range": list(rangeValue) if rangeValue is not None else None,
+                "restart": bool(getattr(item, "restart", False)),
+            })
+        return {"items": items}
+
+    def _restoreConfigOption(self, item: ConfigItem, value):
+        options = getattr(item, "options", None)
+        if options is None:
+            return value
+        if value in options:
+            return value
+        if isinstance(value, str):
+            for option in options:
+                if (
+                    value == str(option)
+                    or value == str(getattr(option, "value", option))
+                    or value == getattr(option, "name", None)
+                ):
+                    return option
+        raise ApiError(f"配置项 {item.key} 的选项无效")
+
+    async def _setConfig(self, payload: dict) -> dict:
+        values = payload.get("values")
+        if not isinstance(values, dict):
+            raise ApiError("values 必须是对象")
+        itemMap = self._configItemMap()
+        byKey = {}
+        for attrName, item in itemMap.items():
+            byKey[attrName] = item
+            byKey[str(item.key)] = item
+            byKey[str(item.name)] = item
+        changes = []
+        roots = authorizedRoots()
+        for key, value in values.items():
+            item = byKey.get(str(key))
+            if item is None:
+                raise ApiError(f"未知配置项：{key}")
+            attrName = next((name for name, candidate in itemMap.items() if candidate is item), "")
+            if not self._isVisibleConfig(attrName, item) and item is not cfg.lastOutputFolder:
+                raise ApiError(f"该配置项不允许通过 Web 修改：{key}", 403)
+            value = self._restoreConfigOption(item, value)
+            if self._configType(item, item.value) == "path":
+                value = str(resolveAuthorized(str(value), roots, writable=True))
+            changes.append((item, value))
+
+        def apply():
+            for item, value in changes:
+                cfg.set(item, value)
+            return self._configData()
+
+        result = await self._onUiThread(apply)
+        result["ok"] = True
+        return result
+
+    def _categoryFromPayload(self, payload: dict) -> Category:
+        data = payload.get("category", payload)
+        if not isinstance(data, dict):
+            raise ApiError("分类数据必须是对象")
+        data = dict(data)
+        data["name"] = str(data.get("name", "")).strip()
+        if not data["name"]:
+            raise ApiError("分类名称不能为空")
+        if "icon" in data:
+            data["icon"] = str(data["icon"])
+        if "folder" in data and data["folder"] is not None:
+            data["folder"] = str(data["folder"]).strip()
+        return Category.fromDict(data)
+
+    def _validateCategoryFolder(self, category: Category) -> None:
+        if not category.folder:
+            return
+        folder = category.folder.replace("{default}", str(cfg.downloadFolder.value))
+        resolveAuthorizedDestination(folder, authorizedRoots())
+
+    async def _categories(self) -> dict:
+        return {"categories": await self._onUiThread(self._categoriesData)}
+
+    async def _categoryAction(self, action: str, payload: dict) -> dict:
+        service = self._featureService._categoryService
+
+        def apply():
+            if action in {"add", "update"}:
+                category = self._categoryFromPayload(payload)
+                self._validateCategoryFolder(category)
+                if action == "update" and service.categoryById(category.categoryId) is None:
+                    raise ApiError("分类不存在", 404)
+                if action == "add":
+                    service.addCategory(category)
+                else:
+                    service.updateCategory(category)
+            elif action == "delete":
+                categoryId = str(payload.get("categoryId", payload.get("id", "")))
+                if not categoryId:
+                    raise ApiError("请指定分类")
+                service.removeCategory(categoryId)
+            elif action == "reset":
+                service.reset()
+            elif action == "reorder":
+                categoryIds = payload.get("categoryIds", payload.get("ids"))
+                if not isinstance(categoryIds, list):
+                    raise ApiError("categoryIds 必须是数组")
+                service.reorder([str(categoryId) for categoryId in categoryIds])
+            return {"ok": True, "categories": self._categoriesData()}
+
+        return await self._onUiThread(apply)
+
+    async def _setPlan(self, payload: dict) -> dict:
+        operation = str(payload.get("operation", payload.get("command", ""))).lower()
+        rawAction = str(payload.get("action", "")).lower()
+        if rawAction in {"set", "clear"}:
+            operation = rawAction
+            rawAction = str(payload.get("planAction", payload.get("value", ""))).lower()
+        elif not operation:
+            operation = "clear" if rawAction in {"", "none", "clear"} else "set"
+        actions = {
+            "shutdown": PlanAction.SHUTDOWN,
+            "restart": PlanAction.RESTART,
+            "sleep": PlanAction.SLEEP,
+            "quit": PlanAction.QUIT,
+            "open_file": PlanAction.OPEN_FILE,
+        }
+
+        def apply():
+            if operation == "clear":
+                self._plan.clear()
+                return self._planData()
+            if operation != "set" or rawAction not in actions:
+                raise ApiError("不支持的计划任务操作")
+            filePath = str(payload.get("filePath", ""))
+            if actions[rawAction] == PlanAction.OPEN_FILE:
+                if not filePath:
+                    raise ApiError("请选择计划打开的文件")
+                path = Path(filePath).resolve()
+                roots = authorizedRoots()
+                if not containedBy(path, roots) or not path.exists():
+                    raise ApiError("计划打开的文件不在授权目录中", 403)
+                filePath = str(path)
+            self._plan.set(actions[rawAction], filePath)
+            return self._planData()
+
+        return {"ok": True, "plan": await self._onUiThread(apply)}
+
+    async def _runtimeById(self, payload: dict):
+        runtimeId = str(payload.get("id", payload.get("runtimeId", "")))
+        runtimes = await self._onUiThread(self._featureService.runtimes)
+        runtime = next((item for item in runtimes if item.runtimeId == runtimeId), None)
+        if runtime is None:
+            raise ApiError("运行时不存在", 404)
+        return runtime
+
+    def _runtimeData(self, runtime) -> dict:
+        state = self._runtimeStates.get(runtime.runtimeId, {})
+        return {
+            "id": runtime.runtimeId,
+            "name": str(runtime.name),
+            "title": str(runtime.title),
+            "description": str(runtime.description),
+            "path": str(runtime.path()),
+            "canInstall": bool(runtime.canInstall),
+            "isAppManaged": bool(runtime.isAppManaged()),
+            "installing": bool(state.get("installing", False)),
+            "progress": state.get("progress", 0),
+            "error": str(state.get("error", "")),
+            "version": str(state.get("version", "")),
+            "detail": str(state.get("detail", "")),
+            "latestVersion": str(state.get("latestVersion", "")),
+        }
+
+    async def _runtimes(self) -> dict:
+        runtimes = await self._onUiThread(self._featureService.runtimes)
+        return {"runtimes": [self._runtimeData(runtime) for runtime in runtimes]}
+
+    async def _runtimeAction(self, action: str, payload: dict) -> dict:
+        runtime = await self._runtimeById(payload)
+        runtimeId = runtime.runtimeId
+        state = self._runtimeStates.setdefault(runtimeId, {})
+        if action == "probe":
+            versionInfo = await runtime.probeVersion()
+            latestVersion = ""
+            if runtime.isAppManaged():
+                try:
+                    latestVersion = await runtime.fetchLatestVersion()
+                except Exception:
+                    latestVersion = ""
+            state.update({
+                "version": versionInfo.version,
+                "detail": versionInfo.detail,
+                "latestVersion": latestVersion,
+                "error": "",
+            })
+            return {"ok": True, "runtime": self._runtimeData(runtime)}
+        if action == "delete":
+            if state.get("installing"):
+                raise ApiError("该运行时正在安装", 409)
+            if not runtime.isAppManaged():
+                raise ApiError("只能删除由应用管理的运行时")
+            await self._onUiThread(runtime.delete)
+            state.clear()
+            return {"ok": True, "runtime": self._runtimeData(runtime)}
+        if action == "install":
+            if state.get("installing"):
+                raise ApiError("该运行时正在安装", 409)
+            if not runtime.canInstall:
+                raise ApiError("该运行时不支持一键安装")
+            version = str(payload.get("version", state.get("latestVersion", "")) or "")
+            state.update({"installing": True, "progress": 0, "error": ""})
+
+            def onProgress(progress):
+                state["progress"] = max(0, min(100, int(progress)))
+
+            try:
+                await runtime.install(version, onProgress)
+                if not runtime.isAppManaged():
+                    raise RuntimeError(f"安装后未找到 {runtime.name}")
+            except Exception as e:
+                state.update({"installing": False, "error": str(e)})
+                raise ApiError(f"运行时安装失败：{e}") from e
+            state.update({"installing": False, "progress": 100, "error": ""})
+            return {"ok": True, "runtime": self._runtimeData(runtime)}
+        raise ApiError("不支持的运行时操作")
+
+    def _applyUpdate(self) -> bool:
+        if not self._updates.apply():
+            raise ApiError("更新尚未下载完成，或当前版本不支持在线升级")
+        from PySide6.QtCore import QCoreApplication, QTimer
+        QTimer.singleShot(1000, QCoreApplication.quit)
+        return True
+
+    async def _api(self, method: str, path: str, query: dict, payload: dict) -> tuple[int, dict]:
+        if method == "GET" and path == "/api/state":
+            return 200, await self._state()
+        if method == "GET" and path == "/api/folders":
+            includeFiles = query.get("files", [""])[0].lower() in {"1", "true"}
+            return 200, self._folderListing(query.get("path", [""])[0], includeFiles)
+        if method == "GET" and path == "/api/update":
+            return 200, self._updateStatus()
+        if method == "GET" and path == "/api/draft":
+            return 200, await self._getDraft()
+        if method == "GET" and path == "/api/tasks/detail":
+            return 200, await self._onUiThread(self._taskDetail, query.get("id", [""])[0])
+        if method == "GET" and path == "/api/categories":
+            return 200, await self._categories()
+        if method == "GET" and path == "/api/config":
+            return 200, await self._onUiThread(self._configData)
+        if method == "GET" and path == "/api/runtimes":
+            return 200, await self._runtimes()
+        if method == "POST" and path == "/api/batch":
+            return 200, await self._batch(payload)
+        if method == "POST" and path == "/api/draft/urls":
+            return 200, await self._setDraftUrls(payload)
+        if method == "POST" and path == "/api/draft/item":
+            return 200, await self._editDraftItem(payload)
+        if method == "POST" and path == "/api/draft/refresh":
+            return 200, await self._refreshDraft(payload)
+        if method == "POST" and path == "/api/draft/confirm":
+            return 200, await self._confirmDraft(payload)
+        if method == "POST" and path == "/api/draft/clear":
+            return 200, await self._clearDraft()
+        if method == "POST" and path == "/api/draft/import":
+            return 200, await self._importDraft(payload)
+        if method == "POST" and path == "/api/tasks":
+            return 200, await self._addTask(payload)
+        if method == "POST" and path == "/api/tasks/action":
+            return 200, await self._taskAction(payload)
+        if method == "POST" and path == "/api/tasks/edit":
+            return 200, await self._editTask(payload)
+        if method == "POST" and path.startswith("/api/categories/"):
+            action = path.removeprefix("/api/categories/")
+            if action in {"add", "update", "delete", "reset", "reorder"}:
+                return 200, await self._categoryAction(action, payload)
+        if method == "POST" and path == "/api/config":
+            return 200, await self._setConfig(payload)
+        if method == "POST" and path == "/api/plan":
+            return 200, await self._setPlan(payload)
+        if method == "POST" and path.startswith("/api/runtimes/"):
+            action = path.removeprefix("/api/runtimes/")
+            if action in {"probe", "install", "delete"}:
+                return 200, await self._runtimeAction(action, payload)
+        if method == "POST" and path == "/api/update/check":
+            self._updates.check()
+            return 202, self._updateStatus()
+        if method == "POST" and path == "/api/update/download":
+            if not self._updates.canSelfUpdate():
+                raise ApiError("程序目录不可写，无法在线升级", 403)
+            self._updates.download("app")
+            return 202, self._updateStatus()
+        if method == "POST" and path == "/api/update/apply":
+            return 200, {"ok": await self._onUiThread(self._applyUpdate), "message": "正在完成升级并重启"}
+        raise ApiError("接口不存在", 404)
+
+    async def _handleClient(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            method, target, _ = lines[0].split(" ", 2)
+            headers = {}
+            for line in lines[1:]:
+                name, separator, value = line.partition(":")
+                if separator:
+                    headers[name.lower()] = value.strip()
+            length = int(headers.get("content-length", "0"))
+            if length < 0 or length > MAX_BODY:
+                raise ApiError("请求过大", 413)
+            body = await reader.readexactly(length) if length else b""
+            parsed = urlsplit(target)
+            path = parsed.path
+            if path.startswith("/api/"):
+                try:
+                    payload = json.loads(body) if body else {}
+                    if not isinstance(payload, dict):
+                        raise ValueError
+                except (ValueError, UnicodeDecodeError) as e:
+                    raise ApiError("JSON 请求格式错误") from e
+                status, data = await self._api(method, path, parse_qs(parsed.query), payload)
+                await self._send(
+                    writer, status,
+                    json.dumps(jsonValue(data), ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
+            elif method == "GET" and path in STATIC_FILES:
+                filename, contentType = STATIC_FILES[path]
+                filePath = self._webDir / filename
+                if not filePath.is_file():
+                    raise ApiError("页面文件不存在", 404)
+                await self._send(writer, 200, filePath.read_bytes(), contentType)
+            else:
+                raise ApiError("页面不存在", 404)
+        except ApiError as e:
+            await self._send(writer, e.status,
+                             json.dumps({"error": str(e)}, ensure_ascii=False).encode("utf-8"),
+                             "application/json; charset=utf-8")
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError):
+            pass
+        except Exception as e:
+            logger.opt(exception=e).error("飞牛 Web 请求处理失败")
+            await self._send(writer, 500,
+                             json.dumps({"error": str(e)}, ensure_ascii=False).encode("utf-8"),
+                             "application/json; charset=utf-8")
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
+
+    async def _send(self, writer, status: int, body: bytes, contentType: str) -> None:
+        reason = {
+            200: "OK", 202: "Accepted", 400: "Bad Request", 403: "Forbidden",
+            404: "Not Found", 409: "Conflict", 413: "Content Too Large",
+            500: "Internal Server Error",
+        }.get(status, "OK")
+        head = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {contentType}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1")
+        writer.write(head + body)
+        await writer.drain()

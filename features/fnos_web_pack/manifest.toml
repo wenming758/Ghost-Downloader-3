@@ -1,0 +1,6 @@
+[pack]
+entry = "pack.py"
+class = "FnosWebPack"
+dependencies = []
+version = "2.0.5"
+gdMinVersion = "4.6.4"
