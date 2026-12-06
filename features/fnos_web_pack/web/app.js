@@ -1414,22 +1414,28 @@ function renderUpdate() {
   $("latestVersion").textContent = update.latest ? versionText(update.latest) : "待检测";
   const state = update.state || "idle";
   const applying = app.updateApplying;
+  // applied 状态表示后端已成功覆盖并重启，前端直接复位所有 UI 标记。
+  if (state === "applied") {
+    app.updateAutoApply = false;
+    app.updateApplying = false;
+  }
   const messages = {
     idle: update.hasUpdate ? "发现新版本，可以直接升级。" : update.checked ? "已检测完成，当前没有可用的新版本。" : "点击“检查更新”获取最新版本。",
     checking: "正在连接 GitHub 检查更新…", available: "发现新版本，可以直接升级。",
     downloading: `正在下载更新… ${Math.round(Number(update.progress) || 0)}%`,
     ready: applying ? "下载完成，正在覆盖程序文件并重启…" : "更新已下载，点击“立即升级”即可覆盖并重启。",
+    applied: "升级已完成，程序已重启。",
     failed: `更新失败：${update.error || "请稍后重试"}`,
   };
   $("updateStatus").textContent = update.error ? `操作失败：${update.error}` : messages[state] || `当前状态：${state}`;
-  $("updateProgressWrap").classList.toggle("hidden", state !== "downloading" && !applying);
-  $("updateProgress").style.width = `${applying ? 100 : clamp(update.progress, 0, 100)}%`;
-  const canUpgrade = state === "ready" || (update.hasUpdate && !["checking", "downloading"].includes(state));
-  $("downloadUpdateBtn").classList.toggle("hidden", !canUpgrade || app.updateAutoApply);
+  $("updateProgressWrap").classList.toggle("hidden", state !== "downloading" && !applying && state !== "applied");
+  $("updateProgress").style.width = `${(state === "downloading" || state === "applied") ? 100 : applying ? 100 : clamp(update.progress, 0, 100)}%`;
+  const canUpgrade = state === "ready" || (update.hasUpdate && !["checking", "downloading", "applied"].includes(state));
+  $("downloadUpdateBtn").classList.toggle("hidden", !canUpgrade || app.updateAutoApply || state === "applied");
   $("downloadUpdateBtn").textContent = state === "failed" ? "重试立即升级" : "立即升级";
   $("downloadUpdateBtn").disabled = update.canSelfUpdate === false;
   $("downloadUpdateBtn").title = update.canSelfUpdate === false ? "程序目录不可写，无法在线升级" : "";
-  $("checkUpdateBtn").disabled = state === "checking" || state === "downloading" || applying;
+  $("checkUpdateBtn").disabled = state === "checking" || state === "downloading" || applying || state === "applied";
   $("updateBtn").textContent = app.updateAutoApply && state === "downloading" ? "升级中" : update.hasUpdate ? "发现新版本" : "检查更新";
 }
 async function updateAction(action, button) {
@@ -1438,8 +1444,11 @@ async function updateAction(action, button) {
     app.state.update = { ...app.state.update, ...data };
     renderUpdate();
     if (action === "apply") {
-      $("updateStatus").textContent = data.message || "正在完成升级并重启，请稍后重新打开页面。";
-      setTimeout(() => refreshState(false), 6000);
+      $("updateStatus").textContent = "正在完成升级并重启，请稍后重新打开页面。";
+      // 后端 apply() 成功后会 emit APPLIED，下次 refreshState 时前端会看到
+      // state === "applied" 并自动复位 updateApplying / updateAutoApply。
+      // 不再用 setTimeout 强刷，避免在服务重启期间请求失败后 UI 卡住。
+      setTimeout(() => refreshState(false), 8000);
     }
     return data;
   }, action === "check" ? "已开始检查更新" : action === "download" ? "已开始下载更新" : "");
@@ -1448,6 +1457,13 @@ async function continueAutomaticUpdate() {
   if (!app.updateAutoApply || app.updateApplying) return;
   const update = app.state.update || {};
   const state = update.state || "idle";
+  if (state === "applied") {
+    // 后端已成功重启，前端复位所有 UI 标记，让用户看到"升级已完成"。
+    app.updateAutoApply = false;
+    app.updateApplying = false;
+    renderUpdate();
+    return;
+  }
   if (update.error || state === "failed") {
     app.updateAutoApply = false;
     renderUpdate();

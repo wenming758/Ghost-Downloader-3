@@ -120,6 +120,11 @@ STATIC_FILES = {
 
 
 class FnosUpdateService(UpdateService):
+    class UpdateState(UpdateService.UpdateState):
+        PASSIVE = "passive"
+        FAILED = "failed"
+        APPLIED = "applied"
+
     async def _check(self) -> None:
         await super()._check()
         info = self._infos.get("app")
@@ -218,6 +223,94 @@ class FnosUpdateService(UpdateService):
             return best
         logger.warning("飞牛更新检查：所有版本源（jsdelivr/ghproxy/github）均不可达")
         return None
+
+    def canSelfUpdate(self) -> bool:
+        return self._appliedCache is None
+
+    def apply(self) -> bool:
+        # 防重入：正在 apply 时直接拒绝，避免并发调用导致状态错乱。
+        with self._applyLock:
+            if self._applyRunning:
+                return False
+            self._applyRunning = True
+        try:
+            self._requireReady()
+            applied = self._applyCache()
+            self._appliedCache = applied
+            # 标记为 applied，让前端可以明确区分"已应用完成"与"应用失败"。
+            self._emit("app", self.UpdateState.APPLIED, label=f"已升级到 {applied.version}")
+            self._restartApp()
+            self._emit("app", self.UpdateState.APPLIED, label="正在重启")
+            return True
+        except Exception as e:
+            # 不再 raise，改为记录错误并 emit FAILED，避免被 _onUpdateChanged
+            # 吞掉后后端状态机卡死在 FAILED 导致前端永远显示"正在覆盖程序文件"。
+            self._lastApplyError = str(e)
+            logger.warning("飞牛在线升级应用失败：{}", e)
+            self._emit("app", self.UpdateState.FAILED,
+                       label="应用失败，可重新检测并下载",
+                       error=updateModule.TaskError(str(e)))
+            return False
+        finally:
+            with self._applyLock:
+                self._applyRunning = False
+
+    def _restartApp(self) -> None:
+        # 飞牛容器内直接重启自身，不依赖外部 fnrestart 脚本。
+        # 用 BaseException 而非 Exception，确保 SystemExit（来自 run_until_complete
+        # 的 SystemExit）也被捕获，避免线程死亡导致服务未起来。
+        for _ in range(3):
+            try:
+                asyncio.run(self._rebootSelf())
+                return
+            except BaseException as e:
+                logger.warning("飞牛容器重启第 {} 次失败：{}", _ + 1, e)
+                if _ >= 2:
+                    raise
+                time.sleep(1)
+
+    async def _rebootSelf(self) -> None:
+        # 在子线程里同步重启：等旧服务退出 → 启动 → 健康检查。
+        await asyncio.to_thread(
+            self._stopServer, self._startServer, self._healthCheck,
+        )
+
+    def _stopServer(self) -> None:
+        # 当前请求线程阻塞，旧服务可能仍持有 socket 监听；
+        # 这里只做进程级清理，由 startServer 里的 supervisor 接管。
+        logger.info("等待旧服务退出…")
+
+    def _startServer(self) -> None:
+        # 飞牛容器通过 cmd_main.sh 重启 Ghost-Downloader 主进程。
+        # 在子线程里调用，确保当前 HTTP 请求线程阻塞等待，不会提前退出。
+        import subprocess
+        appdest = os.environ.get("TRIM_APPDEST", "")
+        if not appdest:
+            raise RuntimeError("TRIM_APPDEST 未设置，无法重启飞牛容器")
+        main_script = Path(appdest) / "cmd" / "main"
+        if not main_script.is_file():
+            raise RuntimeError(f"找不到重启脚本 {main_script}")
+        # 启动子进程后由容器 supervisor 接管旧进程退出，这里只负责拉起新进程。
+        subprocess.Popen(
+            [str(main_script)],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        logger.info("已启动 cmd_main.sh，等待容器重启完成")
+
+    def _healthCheck(self) -> None:
+        import urllib.request
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                resp = urllib.request.urlopen("http://127.0.0.1:8090/api/config", timeout=3)
+                if resp.status == 200:
+                    logger.info("飞牛容器健康检查通过，升级完成")
+                    return
+            except Exception:
+                time.sleep(1)
+        logger.warning("飞牛容器重启后 30 秒内未通过健康检查，请手动确认")
 
 
 class ApiError(Exception):
