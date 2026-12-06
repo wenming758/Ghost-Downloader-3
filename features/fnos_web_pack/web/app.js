@@ -301,11 +301,17 @@ function renderDailyGreeting(forceNew = false) {
   if (forceNew || !lastGreeting || lastGreeting.slot !== greetingSlot()) {
     lastGreeting = pickGreeting(new Date(), lastGreeting);
   }
-  $("greetingEmoji").textContent = lastGreeting.emoji;
-  $("greetingText").textContent = lastGreeting.text;
-  const dateLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date());
-  $("greetingDate").textContent = `${dateLabel} · 每日问候`;
-  $("dailyGreeting").title = `点击切换问候语：${lastGreeting.emoji} ${lastGreeting.text}`;
+  const emojiEl = $("greetingEmoji");
+  const textEl = $("greetingText");
+  const dateEl = $("greetingDate");
+  const greetingEl = $("dailyGreeting");
+  if (emojiEl) emojiEl.textContent = lastGreeting.emoji;
+  if (textEl) textEl.textContent = lastGreeting.text;
+  if (dateEl) {
+    const dateLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date());
+    dateEl.textContent = `${dateLabel} · 每日问候`;
+  }
+  if (greetingEl) greetingEl.title = `点击切换问候语：${lastGreeting.emoji} ${lastGreeting.text}`;
 }
 function renderHeader() {
   const speed = app.state.currentSpeed ?? app.state.speed ?? 0;
@@ -1589,8 +1595,22 @@ async function handleAction(action, element) {
 }
 
 function bindEvents() {
+  // 问候语点击直接切换，不依赖冒泡，避免被其他处理器拦截。
+  const greetingEl = $("dailyGreeting");
+  if (greetingEl) {
+    greetingEl.addEventListener("click", () => {
+      console.debug("[greeting] click → 切换问候语");
+      renderDailyGreeting(true);
+    });
+    greetingEl.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        console.debug("[greeting] keydown → 切换问候语");
+        renderDailyGreeting(true);
+      }
+    });
+  }
   document.addEventListener("click", async event => {
-    if (event.target.closest("#dailyGreeting")) { renderDailyGreeting(true); return; }
     const close = event.target.closest("[data-close]");
     if (close) { closeDialog(close.dataset.close); return; }
     const nav = event.target.closest("[data-nav]");
@@ -1653,8 +1673,6 @@ function bindEvents() {
     if (card && !event.target.closest("button,input,select,textarea,a,label")) openTaskDetail(card.dataset.taskCard);
   });
   document.addEventListener("keydown", event => {
-    const greeting = event.target.closest("#dailyGreeting");
-    if (greeting && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); renderDailyGreeting(true); return; }
     const card = event.target.closest("[data-task-card]");
     if (card && event.target === card && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); openTaskDetail(card.dataset.taskCard); }
     if (event.key === "Escape" && app.detailId) closeDrawer();
