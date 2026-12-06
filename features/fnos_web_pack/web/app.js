@@ -305,7 +305,7 @@ function renderDailyGreeting(forceNew = false) {
   $("greetingText").textContent = lastGreeting.text;
   const dateLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date());
   $("greetingDate").textContent = `${dateLabel} · 每日问候`;
-  $("dailyGreeting").title = `${lastGreeting.emoji} ${lastGreeting.text}`;
+  $("dailyGreeting").title = `点击切换问候语：${lastGreeting.emoji} ${lastGreeting.text}`;
 }
 function renderHeader() {
   const speed = app.state.currentSpeed ?? app.state.speed ?? 0;
@@ -1574,6 +1574,7 @@ async function handleAction(action, element) {
 
 function bindEvents() {
   document.addEventListener("click", async event => {
+    if (event.target.closest("#dailyGreeting")) { renderDailyGreeting(true); return; }
     const close = event.target.closest("[data-close]");
     if (close) { closeDialog(close.dataset.close); return; }
     const nav = event.target.closest("[data-nav]");
@@ -1636,6 +1637,8 @@ function bindEvents() {
     if (card && !event.target.closest("button,input,select,textarea,a,label")) openTaskDetail(card.dataset.taskCard);
   });
   document.addEventListener("keydown", event => {
+    const greeting = event.target.closest("#dailyGreeting");
+    if (greeting && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); renderDailyGreeting(true); return; }
     const card = event.target.closest("[data-task-card]");
     if (card && event.target === card && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); openTaskDetail(card.dataset.taskCard); }
     if (event.key === "Escape" && app.detailId) closeDrawer();

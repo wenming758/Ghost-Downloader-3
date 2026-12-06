@@ -70,7 +70,9 @@ h1, h2, h3, h4 { letter-spacing: -.02em; }
 .topbar { position: sticky; top: 0; z-index: 15; min-height: 86px; display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 17px clamp(18px, 3vw, 40px); border-bottom: 2px solid rgba(222, 217, 238, .8); background: rgba(246, 245, 251, .72); backdrop-filter: blur(18px); }
 .top-title h1 { margin: 0; font-size: 20px; }
 .top-title p { margin: 5px 0 0; font-size: 12px; color: var(--muted); }
-.daily-greeting { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 370px; margin-left: auto; padding: 8px 14px; border: 2px solid rgba(210, 199, 239, .85); border-radius: 17px; background: rgba(255, 255, 255, .76); box-shadow: 0 3px 0 rgba(115, 87, 223, .09); }
+.daily-greeting { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 370px; margin-left: auto; padding: 8px 14px; border: 2px solid rgba(210, 199, 239, .85); border-radius: 17px; background: rgba(255, 255, 255, .76); box-shadow: 0 3px 0 rgba(115, 87, 223, .09); cursor: pointer; transition: transform .15s ease, box-shadow .15s ease; }
+.daily-greeting:hover { transform: translateY(-1px); box-shadow: 0 5px 0 rgba(115, 87, 223, .15); }
+.daily-greeting:focus-visible { outline: 2px solid var(--purple-dark); outline-offset: 2px; }
 .greeting-emoji { flex: none; font-family: "Segoe UI Emoji", "Apple Color Emoji", sans-serif; font-size: 30px; line-height: 1; filter: drop-shadow(0 2px 2px rgba(89, 64, 193, .16)); }
 .greeting-copy { min-width: 0; }
 .greeting-copy strong, .greeting-copy span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
