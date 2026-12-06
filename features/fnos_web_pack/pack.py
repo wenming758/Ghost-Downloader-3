@@ -95,7 +95,15 @@ class FnosUpdateService(UpdateService):
         info = self._infos.get("app")
         appData = self._versionsData.get("app", {})
         rawLatest = str(appData.get("version", ""))
-        if info is None or info.error or not rawLatest:
+        if info is None:
+            return
+        # 获取失败时明确标记为失败并把错误暴露给前端，
+        # 避免被静默显示成“当前没有可用的新版本”，让用户误以为没有更新。
+        if info.error or not rawLatest:
+            self._emit("app", updateModule.UpdateState.FAILED,
+                       error=info.error or updateModule.TaskError(
+                           "无法连接更新服务器，请检查网络后重试"),
+                       latestVersion="")
             return
         latest = str(appData.get("displayVersion") or displayPackageVersion(rawLatest))
         if isPackageNewer(PACKAGE_VERSION, rawLatest):
@@ -110,30 +118,76 @@ class FnosUpdateService(UpdateService):
             self._emit("app", info.state, latestVersion=latest)
 
     async def _fetchVersions(self) -> dict | None:
-        data = await super()._fetchVersions()
-        if data is not None:
-            return data
-        client = buildClient(
-            headers={"accept": "application/vnd.github+json"},
-            timeout=15,
-            shouldVerifySsl=True,
-        )
-        try:
-            response = await client.get(
-                "https://api.github.com/repos/wenming758/Ghost-Downloader-3/contents/versions.json?ref=main"
+        # 飞牛版不依赖上游镜像配置，自备多个国内可达源并发竞速：
+        # 取成功结果里版本号最高的，避免某源（如 CDN）缓存旧版本造成“检测不到更新”；
+        # 一旦拿到比当前新的版本就立即返回，无需等待慢源。全部失败才返回 None。
+        name = updateModule.APP_REPO.name
+        candidates = [
+            ("jsdelivr", f"https://cdn.jsdelivr.net/gh/{name}@main/versions.json", False),
+            ("ghproxy",
+             f"https://ghproxy.monkeyray.net/https://raw.githubusercontent.com/{name}/main/versions.json",
+             False),
+            ("github-raw", f"https://raw.githubusercontent.com/{name}/main/versions.json", False),
+            ("github-api",
+             f"https://api.github.com/repos/{name}/contents/versions.json?ref=main", True),
+        ]
+
+        async def attempt(source: str, url: str, is_api: bool):
+            client = buildClient(
+                headers={"accept": "application/vnd.github+json"} if is_api else {},
+                timeout=12, shouldVerifySsl=True,
             )
-            response.raise_for_status()
-            envelope = await response.json()
-            content = envelope.get("content", "") if isinstance(envelope, dict) else ""
-            if not content:
+            try:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                if is_api:
+                    envelope = await resp.json()
+                    content = envelope.get("content", "") if isinstance(envelope, dict) else ""
+                    if not content:
+                        return None
+                    data = json.loads(base64.b64decode(content).decode("utf-8"))
+                else:
+                    data = await resp.json()
+                if isinstance(data, dict) and data.get("app", {}).get("version"):
+                    return data
                 return None
-            data = json.loads(base64.b64decode(content).decode("utf-8"))
-            return data if isinstance(data, dict) else None
-        except Exception as e:
-            logger.warning("通过 GitHub API 获取更新清单失败: {}", repr(e))
-            return None
+            except Exception as e:
+                logger.debug("飞牛更新检查从 {} 失败: {}", source, repr(e))
+                return None
+            finally:
+                client.close()
+
+        pending = [asyncio.create_task(attempt(s, u, a)) for s, u, a in candidates]
+        best: dict | None = None
+        bestKey = ((0, 0, 0), 0)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for fut in done:
+                    try:
+                        result = fut.result()
+                    except Exception:
+                        continue
+                    if not isinstance(result, dict):
+                        continue
+                    ver = str(result.get("app", {}).get("version", ""))
+                    if not ver:
+                        continue
+                    key = packageVersionKey(ver)
+                    if best is None or key > bestKey:
+                        best = result
+                        bestKey = key
+                # 已拿到结果且确认有更新 → 快速返回，不再等待慢源
+                if best is not None and isPackageNewer(
+                        PACKAGE_VERSION, best.get("app", {}).get("version", "")):
+                    return best
         finally:
-            client.close()
+            for fut in pending:
+                fut.cancel()
+        if best is not None:
+            return best
+        logger.warning("飞牛更新检查：所有版本源（jsdelivr/ghproxy/github）均不可达")
+        return None
 
 
 class ApiError(Exception):

@@ -226,6 +226,15 @@ async function refreshState(silent = true) {
     app.selectedTasks.forEach(id => { if (!existing.has(id)) app.selectedTasks.delete(id); });
     renderHeader();
     renderTasks();
+    // 在线升级触发后端退出重启；后端一旦恢复响应（state 不再是下载/就绪态），
+    // 说明覆盖重启已完成，立即解除“正在覆盖”UI 态，避免页面永久卡在重启提示。
+    if (app.updateApplying) {
+      const ust = (app.state.update && app.state.update.state) || "idle";
+      if (!["checking", "downloading", "ready"].includes(ust)) {
+        app.updateApplying = false;
+        app.updateAutoApply = false;
+      }
+    }
     renderUpdate();
     if (app.updateAutoApply) void continueAutomaticUpdate();
     if (app.page === "settings") renderCategories();
