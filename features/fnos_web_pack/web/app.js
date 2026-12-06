@@ -1450,11 +1450,13 @@ async function updateAction(action, button) {
     app.state.update = { ...app.state.update, ...data };
     renderUpdate();
     if (action === "apply") {
-      $("updateStatus").textContent = "正在完成升级并重启，请稍后重新打开页面。";
-      // 后端 apply() 成功后会 emit APPLIED，下次 refreshState 时前端会看到
-      // state === "applied" 并自动复位 updateApplying / updateAutoApply。
-      // 不再用 setTimeout 强刷，避免在服务重启期间请求失败后 UI 卡住。
-      setTimeout(() => refreshState(false), 8000);
+      // 强制关闭对话框，避免 UI 卡住。后端 _restartApp 会让 supervisor
+      // 在旧进程退出后自动拉起新进程，前端用 8 秒后 location.reload() 等待。
+      app.updateAutoApply = false;
+      app.updateApplying = false;
+      $("updateStatus").textContent = "升级已完成，正在重启程序…";
+      closeDialog("updateDialog");
+      setTimeout(() => { location.reload(); }, 8000);
     }
     return data;
   }, action === "check" ? "已开始检查更新" : action === "download" ? "已开始下载更新" : "");

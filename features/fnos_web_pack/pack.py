@@ -239,7 +239,9 @@ class FnosUpdateService(UpdateService):
             self._appliedCache = applied
             # 标记为 applied，让前端可以明确区分"已应用完成"与"应用失败"。
             self._emit("app", self.UpdateState.APPLIED, label=f"已升级到 {applied.version}")
+            # 文件已覆盖，强制退出当前进程，由 supervisor 自动拉起新进程。
             self._restartApp()
+            # _restartApp 会 os._exit(0)，不会走到这里；保留 emit 仅作兜底。
             self._emit("app", self.UpdateState.APPLIED, label="正在重启")
             return True
         except Exception as e:
@@ -256,61 +258,26 @@ class FnosUpdateService(UpdateService):
                 self._applyRunning = False
 
     def _restartApp(self) -> None:
-        # 飞牛容器内直接重启自身，不依赖外部 fnrestart 脚本。
-        # 用 BaseException 而非 Exception，确保 SystemExit（来自 run_until_complete
-        # 的 SystemExit）也被捕获，避免线程死亡导致服务未起来。
-        for _ in range(3):
-            try:
-                asyncio.run(self._rebootSelf())
-                return
-            except BaseException as e:
-                logger.warning("飞牛容器重启第 {} 次失败：{}", _ + 1, e)
-                if _ >= 2:
-                    raise
-                time.sleep(1)
+        # 强制退出当前进程，由飞牛容器 supervisor（cmd_main.sh）自动拉起新进程。
+        # 不再在 apply() 调用线程里做子线程阻塞 + Popen + 健康检查，
+        # 避免 SystemExit 冒到线程死亡或 socket 未释放等复杂问题。
+        logger.info("飞牛在线升级：文件已覆盖，强制退出进程让 supervisor 重启…")
+        try:
+            self._stopSelf()
+        except BaseException as e:
+            logger.warning("停止自身失败：{}", e)
+        # 兜底：若 _stopSelf 未真正退出（例如当前不在主线程），os._exit 强退。
+        os._exit(0)
 
-    async def _rebootSelf(self) -> None:
-        # 在子线程里同步重启：等旧服务退出 → 启动 → 健康检查。
-        await asyncio.to_thread(
-            self._stopServer, self._startServer, self._healthCheck,
-        )
-
-    def _stopServer(self) -> None:
-        # 当前请求线程阻塞，旧服务可能仍持有 socket 监听；
-        # 这里只做进程级清理，由 startServer 里的 supervisor 接管。
-        logger.info("等待旧服务退出…")
-
-    def _startServer(self) -> None:
-        # 飞牛容器通过 cmd_main.sh 重启 Ghost-Downloader 主进程。
-        # 在子线程里调用，确保当前 HTTP 请求线程阻塞等待，不会提前退出。
-        import subprocess
-        appdest = os.environ.get("TRIM_APPDEST", "")
-        if not appdest:
-            raise RuntimeError("TRIM_APPDEST 未设置，无法重启飞牛容器")
-        main_script = Path(appdest) / "cmd" / "main"
-        if not main_script.is_file():
-            raise RuntimeError(f"找不到重启脚本 {main_script}")
-        # 启动子进程后由容器 supervisor 接管旧进程退出，这里只负责拉起新进程。
-        subprocess.Popen(
-            [str(main_script)],
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        logger.info("已启动 cmd_main.sh，等待容器重启完成")
-
-    def _healthCheck(self) -> None:
-        import urllib.request
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            try:
-                resp = urllib.request.urlopen("http://127.0.0.1:8090/api/config", timeout=3)
-                if resp.status == 200:
-                    logger.info("飞牛容器健康检查通过，升级完成")
-                    return
-            except Exception:
-                time.sleep(1)
-        logger.warning("飞牛容器重启后 30 秒内未通过健康检查，请手动确认")
+    def _stopSelf(self) -> None:
+        # 优雅停止：通知 supervisor 重新拉起。飞牛容器 cmd_main.sh 会循环启动
+        # 主进程，旧进程退出后自动进入下一轮。
+        import signal
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+        except BaseException as e:
+            logger.warning("SIGTERM 自身失败：{}", e)
 
 
 class ApiError(Exception):
