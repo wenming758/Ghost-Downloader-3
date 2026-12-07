@@ -188,6 +188,7 @@ class TaskCard(CardWidget):
         self._isFileMissing = False
         self._isDragPending = False
         self._hasDragged = False
+        self.isRestorable = False
         self._dragStartPos = QPoint()
         self._lastStatus: TaskStatus | None = None
 
@@ -365,14 +366,26 @@ class TaskCard(CardWidget):
         for spec in self.buttons:
             if names is not None and spec.name not in names:
                 continue
-            if spec.states is None:
-                continue
             button = getattr(self, f"{spec.name}Button")
+            if spec.states is None:
+                if self.isRestorable and spec.name == "delete":
+                    button.setIcon(FluentIcon.UPDATE)
+                    button.setVisible(True)
+                    button.setEnabled(True)
+                continue
             fn = spec.states.get(self._task.status) or spec.states.get(None)
             state = fn(self._task) if fn else spec.default
             button.setIcon(state.icon if state.icon is not None else spec.icon)
             button.setVisible(state.visible)
             button.setEnabled(state.enabled)
+
+        if self.isRestorable:
+            self.deleteButton.setToolTip(self.tr("还原"))
+            self.toggleButton.setVisible(False)
+            self.selectFilesButton.setVisible(False)
+            self.checksumButton.setVisible(False)
+            self.openFileButton.setVisible(False)
+            self.openFolderButton.setVisible(False)
 
     def _onToggleClicked(self) -> None:
         if self._task.isSeeding:
@@ -389,6 +402,9 @@ class TaskCard(CardWidget):
         pass
 
     def _onDeleteClicked(self) -> None:
+        if self.isRestorable:
+            self._taskService.restoreDeletedTask(self._task)
+            return
         from qfluentwidgets import MessageBox
         dialog = MessageBox(self.tr("删除任务"), self.tr("确定要删除这个下载任务吗？"), self.window())
         deleteFiles = CheckBox(self.tr("同时删除已下载的文件"))
@@ -466,6 +482,14 @@ class TaskCard(CardWidget):
         moveToFront = Action(FluentIcon.UP, self.tr("移到最前"), self)
         moveToFront.triggered.connect(lambda: self._taskService.moveToFront([self._task.taskId]))
         menu.addAction(moveToFront)
+
+        if self.isRestorable:
+            restore = Action(FluentIcon.UPDATE, self.tr("还原"), self)
+            restore.triggered.connect(lambda: self._taskService.restoreDeletedTask(self._task))
+            menu.addAction(restore)
+            permanent = Action(FluentIcon.REMOVE, self.tr("彻底删除"), self)
+            permanent.triggered.connect(lambda: self._taskService.deleteDeletedTask(self._task))
+            menu.addAction(permanent)
 
         redownload = Action(FluentIcon.UPDATE, self.tr("重新下载"), self)
         redownload.triggered.connect(lambda: self._taskService.redownload(self._task))

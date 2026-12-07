@@ -34,6 +34,7 @@ class FilterMode(IntEnum):
     ALL = 0
     ACTIVE = 1
     COMPLETED = 2
+    DELETED = 3
 
 
 FILTER_TO_STATUSES = {
@@ -45,6 +46,7 @@ ROUTE_TO_FILTER = {
     "all": FilterMode.ALL,
     "active": FilterMode.ACTIVE,
     "completed": FilterMode.COMPLETED,
+    "deleted": FilterMode.DELETED,
 }
 
 
@@ -65,6 +67,8 @@ class TaskCommandBarView(CommandBarView):
         self.deleteAction = Action(FluentIcon.DELETE, self.tr("删除"), self)
         self.copyUrlAction = Action(FluentIcon.COPY, self.tr("复制链接"), self)
         self.moveCategoryAction = Action(FluentIcon.TAG, self.tr("移动到分类"), self)
+        self.restoreAction = Action(FluentIcon.UPDATE, self.tr("还原"), self)
+        self.permanentDeleteAction = Action(FluentIcon.REMOVE, self.tr("彻底删除"), self)
         self.selectAllAction = Action(FluentIcon.CLEAR_SELECTION, self.tr("全选"), self)
         self.selectMissingAction = Action(FluentIcon.REMOVE, self.tr("选择缺失"), self)
         self.invertSelectAction = Action(FluentIcon.CUT, self.tr("反选"), self)
@@ -75,6 +79,8 @@ class TaskCommandBarView(CommandBarView):
         self.addAction(self.moveToFrontAction)
         self.addAction(self.redownloadAction)
         self.addAction(self.deleteAction)
+        self.addAction(self.restoreAction)
+        self.addAction(self.permanentDeleteAction)
         self.addAction(self.copyUrlAction)
         self.addAction(self.moveCategoryAction)
         self.addSeparator()
@@ -90,6 +96,8 @@ class TaskCommandBarView(CommandBarView):
         shadow.setColor(QColor(0, 0, 0, 80 if isDarkTheme() else 30))
         self.setGraphicsEffect(shadow)
 
+        self.restoreAction.setVisible(False)
+        self.permanentDeleteAction.setVisible(False)
         self.moveCategoryAction.setVisible(cfg.isCategoryEnabled.value)
         cfg.isCategoryEnabled.valueChanged.connect(self._onCategoryEnabledChanged)
 
@@ -230,8 +238,9 @@ class TaskPage(QWidget):
         self.filterSegment.addItem("all", FluentIcon.HOME)
         self.filterSegment.addItem("active", FluentIcon.DOWNLOAD)
         self.filterSegment.addItem("completed", FluentIcon.ACCEPT)
+        self.filterSegment.addItem("deleted", FluentIcon.REMOVE)
         self.filterSegment.setCurrentItem("all")
-        for key, tip in (("all", self.tr("全部任务")), ("active", self.tr("活动任务")), ("completed", self.tr("完成任务"))):
+        for key, tip in (("all", self.tr("全部任务")), ("active", self.tr("活动任务")), ("completed", self.tr("完成任务")), ("deleted", self.tr("已删除"))):
             w = self.filterSegment.widget(key)
             w.setToolTip(tip)
             w.installEventFilter(ToolTipFilter(w))
@@ -282,6 +291,8 @@ class TaskPage(QWidget):
     def _bind(self) -> None:
         self._taskService.taskAdded.connect(self._onTaskAdded, owner=self)
         self._taskService.taskRemoved.connect(self._onTaskRemoved, owner=self)
+        self._taskService.deletedTaskAdded.connect(self._onDeletedTaskAdded, owner=self)
+        self._taskService.deletedTaskRemoved.connect(self._onDeletedTaskRemoved, owner=self)
         self._taskService.taskStarted.connect(self._onTaskStarted, owner=self)
         self._taskService.taskPaused.connect(self._onTaskStopped, owner=self)
         self._taskService.taskCompleted.connect(self._onTaskStopped, owner=self)
@@ -323,6 +334,8 @@ class TaskPage(QWidget):
         self.commandView.moveToFrontAction.triggered.connect(self._onMoveToFrontSelected)
         self.commandView.redownloadAction.triggered.connect(self._onRedownloadSelected)
         self.commandView.deleteAction.triggered.connect(self._onDeleteSelected)
+        self.commandView.restoreAction.triggered.connect(self._onRestoreSelected)
+        self.commandView.permanentDeleteAction.triggered.connect(self._onPermanentDeleteSelected)
         self.commandView.copyUrlAction.triggered.connect(self._onCopyUrlSelected)
         self.commandView.moveCategoryAction.triggered.connect(self._onMoveCategorySelected)
         self.commandView.selectAllAction.triggered.connect(self.selectAll)
@@ -347,6 +360,9 @@ class TaskPage(QWidget):
 
     def setFilterMode(self, mode: FilterMode) -> None:
         self._filterMode = mode
+        isDeleted = mode == FilterMode.DELETED
+        self.commandView.restoreAction.setVisible(isDeleted)
+        self.commandView.permanentDeleteAction.setVisible(isDeleted)
         self._refreshList()
 
     def setCategoryFilter(self, categoryId: str) -> None:
@@ -387,10 +403,16 @@ class TaskPage(QWidget):
 
     def selectMissing(self) -> None:
         self._selectedIds.clear()
-        for taskId in self._displayOrder:
-            task = self._taskService.taskById(taskId)
-            if task and task.hasOutputFile and not isExisting(task.outputPath):
-                self._selectedIds.add(taskId)
+        if self._filterMode == FilterMode.DELETED:
+            for taskId in self._displayOrder:
+                task = self._taskService.deletedTaskById(taskId)
+                if task:
+                    self._selectedIds.add(taskId)
+        else:
+            for taskId in self._displayOrder:
+                task = self._taskService.taskById(taskId)
+                if task and task.hasOutputFile and not isExisting(task.outputPath):
+                    self._selectedIds.add(taskId)
         for taskId, card in self._liveCards.items():
             card.setChecked(taskId in self._selectedIds)
 
@@ -543,9 +565,10 @@ class TaskPage(QWidget):
             self._refreshListTimer.start()
 
     def _onCopyUrlSelected(self) -> None:
+        lookup = self._taskService.deletedTaskById if self._filterMode == FilterMode.DELETED else self._taskService.taskById
         urls = [
             task.url for taskId in self._displayOrder
-            if taskId in self._selectedIds and (task := self._taskService.taskById(taskId))
+            if taskId in self._selectedIds and (task := lookup(taskId))
         ]
         QApplication.instance().clipboardListener.setUrls(urls)
 
@@ -601,12 +624,32 @@ class TaskPage(QWidget):
                 self._taskService.delete(task, shouldDeleteFiles)
         self.setSelectionMode(False)
 
+    def _onRestoreSelected(self) -> None:
+        for task in self._taskService.deletedTasksById(self._selectedIds & set(self._displayOrder)):
+            self._taskService.restoreDeletedTask(task)
+        self.setSelectionMode(False)
+
+    def _onPermanentDeleteSelected(self) -> None:
+        from qfluentwidgets import MessageBox
+        tasks = self._taskService.deletedTasksById(self._selectedIds & set(self._displayOrder))
+        if not tasks:
+            return
+        dialog = MessageBox(self.tr("彻底删除"), self.tr("确定要彻底删除选中的任务吗？此操作无法恢复。"), self.window())
+        if dialog.exec():
+            for task in tasks:
+                self._taskService.deleteDeletedTask(task)
+        dialog.deleteLater()
+        self.setSelectionMode(False)
+
     # ── list management ──
 
     def _refreshList(self) -> None:
-        tasks = self._taskService.tasks
+        if self._filterMode == FilterMode.DELETED:
+            tasks = self._taskService.deletedTasks
+        else:
+            tasks = self._taskService.tasks
 
-        if self._filterMode != FilterMode.ALL:
+        if self._filterMode in FILTER_TO_STATUSES:
             statuses = FILTER_TO_STATUSES.get(self._filterMode)
             if statuses is not None:
                 tasks = [t for t in tasks if t.status in statuses]
@@ -663,7 +706,12 @@ class TaskPage(QWidget):
         if self._displayOrder:
             self.emptyStatusWidget.hide()
         else:
-            if not self._taskService.tasks:
+            if self._filterMode == FilterMode.DELETED:
+                if not self._taskService.deletedTasks:
+                    text = self.tr("暂无已删除任务")
+                else:
+                    text = self.tr("没有匹配筛选条件的任务")
+            elif not self._taskService.tasks:
                 text = self.tr("暂无下载任务")
             elif self._searchText and (self._filterMode != FilterMode.ALL or self._categoryFilter):
                 text = self.tr("没有匹配筛选条件的任务")
@@ -718,7 +766,8 @@ class TaskPage(QWidget):
             taskId = self._displayOrder[idx]
             card = self._liveCards.get(taskId)
             if card is None:
-                task = self._taskService.taskById(taskId)
+                lookup = self._taskService.deletedTaskById if self._filterMode == FilterMode.DELETED else self._taskService.taskById
+                task = lookup(taskId)
                 if task is None:
                     continue
                 card = self._createCard(task)
@@ -815,6 +864,8 @@ class TaskPage(QWidget):
     # ── file drag ──
 
     def _onCardDragRequested(self, taskId: str) -> None:
+        if self._filterMode == FilterMode.DELETED:
+            return
         from app.platform.desktop import startFileDrag
         if self._isSelectionMode and taskId in self._selectedIds:
             paths = [
@@ -837,7 +888,7 @@ class TaskPage(QWidget):
         if event.matches(QKeySequence.StandardKey.SelectAll) and self._displayOrder:
             self.setSelectionMode(True)
             self.selectAll()
-        elif event.key() == Qt.Key.Key_Delete and self._isSelectionMode:
+        elif event.key() == Qt.Key.Key_Delete and self._isSelectionMode and self._filterMode != FilterMode.DELETED:
             self._onDeleteSelected()
         else:
             super().keyPressEvent(event)
@@ -859,7 +910,10 @@ class TaskPage(QWidget):
         self._refreshViewport()
 
     def _createCard(self, task: Task) -> TaskCard | None:
-        return self._featureService.taskCard(task, self.scrollWidget)
+        card = self._featureService.taskCard(task, self.scrollWidget)
+        if card is not None and self._filterMode == FilterMode.DELETED:
+            card.isRestorable = True
+        return card
 
     def _onTaskAdded(self, task: Task) -> None:
         self._refreshListTimer.start()
@@ -874,6 +928,20 @@ class TaskPage(QWidget):
             self._selectionAnchor = None
         if not self._tickingIds:
             self._cardRefreshTimer.stop()
+        self._refreshListTimer.start()
+
+    def _onDeletedTaskAdded(self, taskId: str) -> None:
+        if self._filterMode != FilterMode.DELETED:
+            return
+        self._refreshListTimer.start()
+
+    def _onDeletedTaskRemoved(self, taskId: str) -> None:
+        card = self._liveCards.pop(taskId, None)
+        if card is not None:
+            self._unmountCard(card)
+        self._selectedIds.discard(taskId)
+        if self._selectionAnchor == taskId:
+            self._selectionAnchor = None
         self._refreshListTimer.start()
 
     def _onFileDisappeared(self, task: Task) -> None:

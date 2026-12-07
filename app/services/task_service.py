@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import copy
 from pathlib import Path
 from shutil import disk_usage
 from collections.abc import Callable
@@ -219,6 +220,57 @@ class TaskStore:
         return tasks
 
 
+class DeletedTaskStore:
+    """软删除任务仓库：删除任务不彻底丢弃，单独持久化，供"已删除"页签浏览与复制链接。"""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, Task] = {}
+        self._path = APP_DATA_DIR / "deleted_tasks.jsonl"
+
+    def add(self, task: Task) -> None:
+        self._tasks[task.taskId] = task
+
+    def remove(self, taskId: str) -> Task | None:
+        return self._tasks.pop(taskId, None)
+
+    def taskById(self, taskId: str) -> Task | None:
+        return self._tasks.get(taskId)
+
+    @property
+    def tasks(self) -> dict[str, Task]:
+        return self._tasks
+
+    def loadSaved(self) -> None:
+        if not self._path.exists():
+            return
+        with open(self._path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    task = Task.fromDict(json.loads(line))
+                    self._tasks[task.taskId] = task
+                except Exception as e:
+                    logger.opt(exception=e).error("failed to parse deleted task record")
+
+    def flush(self) -> None:
+        lines = []
+        for task in self._tasks.values():
+            try:
+                lines.append(json.dumps(task.toDict(), ensure_ascii=False) + "\n")
+            except Exception as e:
+                logger.opt(exception=e).error("failed to serialize deleted task {}", task.taskId)
+        tempFile = self._path.with_name(self._path.name + ".tmp")
+        try:
+            tempFile.parent.mkdir(parents=True, exist_ok=True)
+            with open(tempFile, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+            tempFile.replace(self._path)
+        except Exception as e:
+            logger.opt(exception=e).error("failed to write deleted_tasks.jsonl")
+
+
 class TaskQueue:
     def __init__(self):
         self._waiting: list[str] = []
@@ -291,6 +343,8 @@ class TaskService:
     nameConflicted = Signal(object)
     overwriteFailed = Signal(object)
     editFailed = Signal(object, object)
+    deletedTaskAdded = Signal(str)
+    deletedTaskRemoved = Signal(str)
 
     def __init__(
         self,
@@ -306,6 +360,7 @@ class TaskService:
         self._categoryService = categoryService
         self._speedMeter = speedMeter
         self._store = TaskStore(deleteRecoverably)
+        self._deletedStore = DeletedTaskStore()
         self._queue = TaskQueue()
         self._seeding: dict[str, str] = {}
         self._checksums: dict[str, ChecksumWork] = {}
@@ -313,6 +368,7 @@ class TaskService:
         self._watchedPaths: dict[str, str] = {}
         self._fileWatcher.fileChanged.connect(self._onWatchedFileChanged)
         self._flushWorkId: str | None = None
+        self._deletedFlushWorkId: str | None = None
 
         cfg.maxTaskNum.valueChanged.connect(self._rebalance)
         cfg.shouldRemoveMissingTasks.valueChanged.connect(self._onShouldRemoveMissingTasksChanged)
@@ -323,6 +379,35 @@ class TaskService:
 
     def taskById(self, taskId: str) -> Task | None:
         return self._store.taskById(taskId)
+
+    @property
+    def deletedTasks(self) -> list[Task]:
+        return list(self._deletedStore.tasks.values())
+
+    def deletedTaskById(self, taskId: str) -> Task | None:
+        return self._deletedStore.taskById(taskId)
+
+    def deletedTasksById(self, taskIds: set[str]) -> list[Task]:
+        return [task for taskId in taskIds if (task := self._deletedStore.taskById(taskId))]
+
+    def restoreDeletedTask(self, task: Task) -> None:
+        if task.taskId in self._store.tasks:
+            self._deletedStore.remove(task.taskId)
+            self._deletedFlushSoon()
+            self.deletedTaskRemoved.emit(task.taskId)
+            return
+        self._categoryService.outputFolderOf(task)
+        self._store.add(task, NameConflictChoice.KEEP_BOTH)
+        self._deletedStore.remove(task.taskId)
+        self._flushSoon()
+        self._deletedFlushSoon()
+        self.taskAdded.emit(task)
+        self.deletedTaskRemoved.emit(task.taskId)
+
+    def deleteDeletedTask(self, task: Task) -> None:
+        self._deletedStore.remove(task.taskId)
+        self._deletedFlushSoon()
+        self.deletedTaskRemoved.emit(task.taskId)
 
     def runningCount(self) -> int:
         return self._queue.runningCount()
@@ -433,8 +518,11 @@ class TaskService:
             task.deletePlaceholders()
         self._cancelWork(task, finished=onStopped)
         self._store.remove(task.taskId)
+        self._deletedStore.add(copy.deepcopy(task))
         self._flushSoon()
+        self._deletedFlushSoon()
         self.taskRemoved.emit(task.taskId)
+        self.deletedTaskAdded.emit(task.taskId)
         self._pump()
 
     def redownload(self, task: Task) -> None:
@@ -538,6 +626,7 @@ class TaskService:
                     self._seed(task)
         for task in (*running, *waiting):
             self._schedule(task)
+        self._deletedStore.loadSaved()
         if cfg.shouldRemoveMissingTasks.value:
             self.removeMissing()
 
@@ -566,6 +655,7 @@ class TaskService:
             self._coroutineRunner.cancel(self._flushWorkId)
             self._flushWorkId = None
         self._store.flush()
+        self._deletedFlushNow()
 
     def _flushSoon(self) -> None:
         if self._flushWorkId is not None:
@@ -573,9 +663,25 @@ class TaskService:
         self._flushWorkId = self._coroutineRunner.submit(
             self._debouncedFlush(), failed=self._onFlushFailed)
 
+    def _deletedFlushSoon(self) -> None:
+        if self._deletedFlushWorkId is not None:
+            self._coroutineRunner.cancel(self._deletedFlushWorkId)
+        self._deletedFlushWorkId = self._coroutineRunner.submit(
+            self._debouncedDeletedFlush(), failed=self._onFlushFailed)
+
+    def _deletedFlushNow(self) -> None:
+        if self._deletedFlushWorkId is not None:
+            self._coroutineRunner.cancel(self._deletedFlushWorkId)
+            self._deletedFlushWorkId = None
+        self._deletedStore.flush()
+
     async def _debouncedFlush(self) -> None:
         await asyncio.sleep(0.2)
         self._coroutineRunner.post(self.flush)
+
+    async def _debouncedDeletedFlush(self) -> None:
+        await asyncio.sleep(0.2)
+        self._coroutineRunner.post(self._deletedFlushNow)
 
     def _onFlushFailed(self, error) -> None:
         self._flushWorkId = None
