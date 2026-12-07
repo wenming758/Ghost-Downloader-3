@@ -914,8 +914,19 @@ function supportedExtensions() {
 function openFolderBrowser(mode, target = "", reparse = false) {
   app.folder = { mode, target, reparse, current: "", parent: "", selected: new Set(), loading: false };
   $("folderTitle").textContent = mode === "import" ? "导入文件" : mode === "file" ? "选择文件" : "选择下载位置";
-  $("folderSubtitle").textContent = mode === "import" ? "仅显示后端支持的文件类型，可多选" : "仅显示飞牛已授权的位置";
+  $("folderSubtitle").textContent = mode === "import" ? "可勾选飞牛授权目录中的文件，或从电脑上传" : "仅显示飞牛已授权的位置";
   $("folderConfirmBtn").textContent = mode === "import" ? "导入选中文件" : mode === "file" ? "选择文件" : "选择当前目录";
+  const uploadBtn = $("folderUploadBtn");
+  if (uploadBtn) uploadBtn.classList.toggle("hidden", mode !== "import");
+  const uploadInput = $("uploadFilesInput");
+  if (uploadInput) {
+    if (mode === "import") {
+      const extensions = Array.from(supportedExtensions());
+      if (extensions.length) uploadInput.setAttribute("accept", extensions.join(","));
+      else uploadInput.removeAttribute("accept");
+    }
+    uploadInput.value = "";
+  }
   openDialog("folderDialog");
   loadFolders("");
 }
@@ -987,6 +998,72 @@ async function confirmFolder(button) {
     closeDialog("folderDialog");
     renderDraft(false);
   }, "文件已加入草稿");
+}
+
+function setFolderUploadState(active, text = "") {
+  const button = $("folderUploadBtn");
+  if (button) button.disabled = active;
+  const confirm = $("folderConfirmBtn");
+  if (confirm) confirm.disabled = active || !app.folder || app.folder.selected.size === 0;
+  if (active) {
+    const entries = $("folderEntries");
+    if (entries) entries.innerHTML = `<div class="empty-state"><span class="spinner"></span><p>正在上传 ${esc(text)}</p></div>`;
+  }
+}
+
+function uploadLocalFile(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/upload?name=${encodeURIComponent(file.name)}`);
+    xhr.responseType = "json";
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
+    };
+    xhr.onload = () => {
+      const data = xhr.response || {};
+      if (xhr.status >= 200 && xhr.status < 300 && data.path) resolve(data);
+      else reject(new Error(data.error || `上传失败（HTTP ${xhr.status}）`));
+    };
+    xhr.onerror = () => reject(new Error("上传失败，请检查网络连接"));
+    xhr.send(file);
+  });
+}
+
+async function uploadLocalFiles(input) {
+  const files = Array.from(input.files || []);
+  input.value = "";
+  const context = app.folder;
+  if (!files.length || !context || context.mode !== "import") return;
+  const extensions = supportedExtensions();
+  const accepted = files.filter(file => {
+    const name = file.name.toLowerCase();
+    const ok = !extensions.size || Array.from(extensions).some(extension => name.endsWith(extension));
+    if (!ok) toast(`已跳过不支持的文件：${file.name}`, "error");
+    return ok;
+  });
+  if (!accepted.length) return;
+  const paths = [];
+  try {
+    for (let index = 0; index < accepted.length; index += 1) {
+      const file = accepted[index];
+      setFolderUploadState(true, `${index + 1}/${accepted.length} ${file.name}`);
+      const data = await uploadLocalFile(file, ratio => {
+        setFolderUploadState(true, `${index + 1}/${accepted.length} ${file.name} ${Math.round(ratio * 100)}%`);
+      });
+      paths.push(data.path);
+    }
+    const data = await api("/api/draft/import", { method: "POST", body: { paths: [...Array.from(context.selected), ...paths] } });
+    app.draft = data;
+    $("draftUrls").value = (data.items || []).map(item => item.url).join("\n");
+    closeDialog("folderDialog");
+    renderDraft(false);
+    toast(`已导入 ${paths.length} 个本地文件`);
+  } catch (error) {
+    toast(error.message, "error");
+    if (app.folder === context && $("folderDialog").open) await loadFolders(context.current || "");
+  } finally {
+    setFolderUploadState(false);
+  }
 }
 
 function openPlan() {
@@ -1571,6 +1648,7 @@ async function handleAction(action, element) {
     case "pick-plan-file": openFolderBrowser("file", "planFile"); break;
     case "folder-up": if (app.folder?.parent !== undefined) await loadFolders(app.folder.parent || ""); break;
     case "folder-confirm": await confirmFolder(element); break;
+    case "folder-upload": $("uploadFilesInput").click(); break;
     case "reload-runtimes": await loadRuntimes(); break;
     case "reload-settings": app.configLoaded = false; await loadSettings(); break;
     case "save-config": await saveConfig(element); break;
@@ -1754,6 +1832,8 @@ function bindEvents() {
   });
   $("confirmOkBtn").addEventListener("click", () => { settleConfirm(true); closeDialog("confirmDialog"); });
   $("confirmDialog").addEventListener("close", () => settleConfirm(false));
+  const uploadInput = $("uploadFilesInput");
+  if (uploadInput) uploadInput.addEventListener("change", () => uploadLocalFiles(uploadInput));
   $$('dialog').forEach(dialog => dialog.addEventListener("click", event => {
     if (event.target !== dialog || dialog.id === "confirmDialog") return;
     const rect = dialog.getBoundingClientRect();

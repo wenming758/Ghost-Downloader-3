@@ -134,7 +134,7 @@
   <dialog id="folderDialog" class="modal folder-modal">
     <div class="modal-header"><div><h2 id="folderTitle">选择位置</h2><p id="folderSubtitle">仅显示飞牛已授权的位置</p></div><button class="close-btn" type="button" data-close="folderDialog" aria-label="关闭">×</button></div>
     <div class="modal-body"><div class="folder-path"><button id="folderUpBtn" class="icon-btn" type="button" data-action="folder-up" title="上级目录">↑</button><div><small>当前路径</small><strong id="folderCurrent">授权目录</strong></div></div><div id="folderSelection" class="folder-selection hidden"></div><div id="folderEntries" class="folder-entries"></div></div>
-    <div class="modal-footer"><button class="btn ghost" type="button" data-close="folderDialog">取消</button><button id="folderConfirmBtn" class="btn primary" type="button" data-action="folder-confirm">选择当前目录</button></div>
+    <div class="modal-footer"><input id="uploadFilesInput" type="file" multiple hidden><button id="folderUploadBtn" class="btn ghost hidden" type="button" data-action="folder-upload">从电脑上传</button><button class="btn ghost" type="button" data-close="folderDialog">取消</button><button id="folderConfirmBtn" class="btn primary" type="button" data-action="folder-confirm">选择当前目录</button></div>
   </dialog>
 
   <dialog id="batchDialog" class="modal">

@@ -103,6 +103,9 @@ def displayPackageVersion(value: str) -> str:
     return f"{match.group(1)}-{match.group(2)}" if match else text
 
 MAX_BODY = 2 * 1024 * 1024
+# 浏览器本地上传的导入文件临时目录（位于应用可写数据目录，持久化但可随时清理）
+UPLOAD_DIR = APP_DATA_DIR / "imports"
+MAX_UPLOAD = 2 * 1024 * 1024 * 1024
 MAX_BATCH_URLS = 10000
 DELETED_TASKS_FILE = APP_DATA_DIR / "deleted_tasks.json"
 MAX_DELETED_TASKS = 500
@@ -375,6 +378,21 @@ def resolveAuthorizedFile(raw: str, roots: list[Path]) -> Path:
     except OSError as e:
         raise ApiError(f"文件无效：{e}") from e
     if not containedBy(path, roots):
+        raise ApiError("该文件未授权，请在应用设置的“可访问文件”中添加", 403)
+    if not path.is_file():
+        raise ApiError("文件不存在或不是普通文件")
+    return path
+
+
+def resolveImportFile(raw: str, roots: list[Path]) -> Path:
+    """导入草稿允许两种来源：飞牛授权目录，或浏览器上传到应用数据目录的临时文件。"""
+    if not raw or not Path(raw).is_absolute():
+        raise ApiError("请选择要导入的文件")
+    try:
+        path = Path(raw).resolve()
+    except OSError as e:
+        raise ApiError(f"文件无效：{e}") from e
+    if not (containedBy(path, roots) or containedBy(path, [UPLOAD_DIR.resolve()])):
         raise ApiError("该文件未授权，请在应用设置的“可访问文件”中添加", 403)
     if not path.is_file():
         raise ApiError("文件不存在或不是普通文件")
@@ -974,21 +992,24 @@ class FnosWebPack(FeaturePack):
 
         return await self._onUiThread(apply)
 
-    async def _importDraft(self, payload: dict) -> dict:
-        paths = payload.get("paths")
-        if not isinstance(paths, list) or not paths:
-            raise ApiError("请选择要导入的文件")
+    async def _supportedExtensions(self) -> set[str]:
         fileTypes = await self._onUiThread(self._featureService.fileTypes)
-        extensions = {
+        return {
             str(extension).lower() if str(extension).startswith(".") else "." + str(extension).lower()
             for fileType in fileTypes
             for extension in fileType.extensions
             if str(extension)
         }
+
+    async def _importDraft(self, payload: dict) -> dict:
+        paths = payload.get("paths")
+        if not isinstance(paths, list) or not paths:
+            raise ApiError("请选择要导入的文件")
+        extensions = await self._supportedExtensions()
         roots = authorizedRoots()
         uris = []
         for raw in paths:
-            path = resolveAuthorizedFile(str(raw), roots)
+            path = resolveImportFile(str(raw), roots)
             if not any(path.name.lower().endswith(extension) for extension in extensions):
                 raise ApiError(f"不支持导入该文件类型：{path.name}")
             uris.append(path.as_uri())
@@ -1527,6 +1548,53 @@ class FnosWebPack(FeaturePack):
             return 200, {"ok": True}
         raise ApiError("接口不存在", 404)
 
+    async def _receiveUpload(self, reader, query, length: int) -> tuple[int, dict]:
+        """接收浏览器上传的本地文件，写入应用数据目录下的 imports/。"""
+        rawName = query.get("name", [""])[0]
+        name = os.path.basename(str(rawName).replace("\\", "/")).strip()
+        if not name or name in {".", ".."}:
+            raise ApiError("文件名无效")
+        if length <= 0:
+            raise ApiError("上传内容为空")
+        if length > MAX_UPLOAD:
+            raise ApiError("文件过大，单个文件不能超过 2 GB", 413)
+        extensions = await self._supportedExtensions()
+        if extensions and not any(name.lower().endswith(extension) for extension in extensions):
+            raise ApiError(f"不支持导入该文件类型：{name}")
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        target = UPLOAD_DIR / name
+        if target.exists():
+            target = UPLOAD_DIR / f"{int(time.time() * 1000)}-{name}"
+        tmp = target.with_name(target.name + ".part")
+        remaining = length
+        try:
+            with open(tmp, "wb") as handle:
+                while remaining > 0:
+                    chunk = await reader.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ApiError("上传中断，请重试")
+                    handle.write(chunk)
+                    remaining -= len(chunk)
+            tmp.replace(target)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        self._pruneUploads()
+        logger.info("飞牛导入：已接收上传文件 {}（{} 字节）", target.name, length)
+        return 200, {"path": str(target), "name": target.name, "size": length}
+
+    def _pruneUploads(self, maxAge: int = 7 * 24 * 3600) -> None:
+        now = time.time()
+        try:
+            for item in UPLOAD_DIR.iterdir():
+                if item.is_file() and now - item.stat().st_mtime > maxAge:
+                    item.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     async def _handleClient(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             head = await reader.readuntil(b"\r\n\r\n")
@@ -1538,11 +1606,21 @@ class FnosWebPack(FeaturePack):
                 if separator:
                     headers[name.lower()] = value.strip()
             length = int(headers.get("content-length", "0"))
-            if length < 0 or length > MAX_BODY:
+            if length < 0:
                 raise ApiError("请求过大", 413)
-            body = await reader.readexactly(length) if length else b""
             parsed = urlsplit(target)
             path = parsed.path
+            if method == "POST" and path == "/api/upload":
+                status, data = await self._receiveUpload(reader, parse_qs(parsed.query), length)
+                await self._send(
+                    writer, status,
+                    json.dumps(jsonValue(data), ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
+                return
+            if length > MAX_BODY:
+                raise ApiError("请求过大", 413)
+            body = await reader.readexactly(length) if length else b""
             if path.startswith("/api/"):
                 try:
                     payload = json.loads(body) if body else {}
