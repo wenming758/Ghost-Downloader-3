@@ -1,7 +1,7 @@
 {
   "app": {
-    "version": "10.0.2",
-    "displayVersion": "10.0.2",
+    "version": "10.0.3",
+    "displayVersion": "10.0.3",
     "patches": {
       "Windows-x86_64": {
         "from": "4.6.3",
@@ -62,9 +62,9 @@
         "size": 59877232
       },
       "Linux-x86_64": {
-        "file": "Ghost-Downloader-v10.0.2-Linux-x86_64.tar.xz",
-        "sha256": "5752b7a254522f8ae5786b642b5892cedaab5d6bb8415e58128c73303e1cf57f",
-        "size": 62033652
+        "file": "Ghost-Downloader-v10.0.3-Linux-x86_64.tar.xz",
+        "sha256": "fb61d8bdc75d018ac1db232fb517634a078693ba59861e8c474083177947f197",
+        "size": 62031652
       },
       "Linux-arm64": {
         "file": "Ghost-Downloader-v4.6.4-Linux-arm64.tar.xz",
