@@ -74,6 +74,16 @@ function fmtBytes(value) {
   return `${number.toFixed(digits)} ${units[index]}`;
 }
 function fmtSpeed(value) { return `${fmtBytes(value)}/s`; }
+function fmtDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  if (!total) return "—";
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours) return `${hours} 小时 ${minutes} 分`;
+  if (minutes) return `${minutes} 分 ${secs} 秒`;
+  return `${secs} 秒`;
+}
 function fmtNumber(value) { return new Intl.NumberFormat("zh-CN").format(Number(value) || 0); }
 function fmtDate(value) {
   if (!value) return "—";
@@ -384,11 +394,16 @@ function taskCardHtml(task) {
   const progress = clamp(task.progress, 0, 100);
   const category = app.state.categories.find(item => item.categoryId === task.category)?.name || (task.category ? task.category : "未分类");
   const primary = taskPrimaryAction(task);
+  const completed = task.status === "completed";
+  const durationSeconds = completed && task.createdAt && task.completedAt
+    ? Math.max(0, Number(task.completedAt) - Number(task.createdAt)) : 0;
+  const averageSpeed = completed && durationSeconds > 0
+    ? (Number(task.downloaded) || Number(task.size) || 0) / durationSeconds : 0;
   return `<article class="task-card card ${selected ? "selected" : ""}" data-task-card="${esc(id)}" tabindex="0" aria-label="打开任务 ${esc(task.name)} 的详情">
     <input class="task-check" type="checkbox" data-task-select="${esc(id)}" ${selected ? "checked" : ""} aria-label="选择任务">
     <div class="task-head"><span class="file-badge">${taskIcon(task)}</span><div class="task-title-wrap"><h3 class="task-name" title="${esc(task.name)}">${esc(task.name || "未命名任务")}</h3><span class="task-pack">${esc(packName(task.packId))} · ${esc(task.packId || "base")}</span></div><span class="status-badge ${statusClass(task.status)}">${esc(statusName(task.status))}</span></div>
     <div class="progress-row"><div class="progress-track"><div class="progress-fill ${task.status === "completed" ? "green" : ""}" style="width:${progress}%"></div></div><span class="progress-text">${progress.toFixed(1)}%</span></div>
-    <div class="task-metrics"><span>已下载 <strong>${esc(fmtBytes(task.downloaded))}</strong> / ${esc(fmtBytes(task.size))}</span><span class="task-speed">${esc(fmtSpeed(task.speed))}</span>${task.queuePosition ? `<span>队列 #${fmtNumber(task.queuePosition)}</span>` : ""}</div>
+    <div class="task-metrics"><span>已下载 <strong>${esc(fmtBytes(task.downloaded))}</strong> / ${esc(fmtBytes(task.size))}</span>${completed ? `<span>用时 <strong>${esc(fmtDuration(durationSeconds))}</strong></span><span>平均速度 <strong>${esc(fmtSpeed(averageSpeed))}</strong></span>` : `<span class="task-speed">${esc(fmtSpeed(task.speed))}</span>${task.queuePosition ? `<span>队列 #${fmtNumber(task.queuePosition)}</span>` : ""}`}</div>
     <p class="task-path" title="${esc(task.dir)}">目录：${esc(task.dir || "—")}</p>
     ${task.error ? `<div class="task-error">错误：${esc(task.error)}</div>` : ""}
     <div class="task-card-footer"><span class="task-category">分类：${esc(category)} · 添加于 ${esc(fmtDate(task.createdAt))}</span><div class="task-actions"><button class="btn tiny secondary" type="button" data-task-action="${primary.action}" data-id="${esc(id)}" ${primary.disabled ? "disabled" : ""}>${primary.label}</button><button class="btn tiny danger-soft" type="button" data-task-action="delete" data-id="${esc(id)}">删除</button></div></div>
@@ -401,12 +416,15 @@ function deletedCardHtml(item) {
   const downloaded = Number(item.downloaded) || 0;
   const deletedAt = item.deletedAt ? fmtDate(item.deletedAt) : "—";
   const createdAt = item.createdAt ? fmtDate(item.createdAt) : "—";
+  const fileState = item.filesDeleted
+    ? '<span class="file-state deleted">已删除下载文件</span>'
+    : '<span class="file-state kept">未删除已下载文件</span>';
   return `<article class="task-card card deleted-card" data-deleted-card="${esc(id)}" tabindex="0">
-    <div class="task-head"><span class="file-badge">${taskIcon(item)}</span><div class="task-title-wrap"><h3 class="task-name" title="${esc(item.name)}">${esc(item.name || "未命名任务")}</h3><span class="task-pack">${esc(packName(item.packId))} · ${esc(item.packId || "base")}${item.filesDeleted ? ' · 已删除本地文件' : ' · 本地文件已保留'}</span></div><span class="status-badge deleted">已删除</span></div>
+    <div class="task-head"><span class="file-badge">${taskIcon(item)}</span><div class="task-title-wrap"><h3 class="task-name" title="${esc(item.name)}">${esc(item.name || "未命名任务")}</h3><span class="task-pack">${esc(packName(item.packId))} · ${esc(item.packId || "base")}</span>${fileState}</div><span class="status-badge deleted">已删除</span></div>
     <div class="task-metrics"><span>大小 <strong>${esc(fmtBytes(size))}</strong></span><span>已下载 <strong>${esc(fmtBytes(downloaded))}</strong></span><span>保存目录 <strong title="${esc(item.dir)}">${esc(item.dir || "—")}</strong></span></div>
     <p class="task-path" title="${esc(item.output)}">输出：${esc(item.output || "—")}</p>
     <div class="deleted-url"><span class="deleted-url-label">下载地址</span><code class="deleted-url-value" title="${esc(url)}">${esc(url || "—")}</code><button class="btn tiny secondary" type="button" data-deleted-copy="${esc(id)}">复制地址</button></div>
-    <div class="task-card-footer"><span class="task-category">添加于 ${esc(createdAt)} · 删除于 ${esc(deletedAt)}</span><div class="task-actions"><button class="btn tiny danger-soft" type="button" data-deleted-remove="${esc(id)}">移除记录</button></div></div>
+    <div class="task-card-footer"><span class="task-category">添加于 ${esc(createdAt)} · 删除于 ${esc(deletedAt)}</span><div class="task-actions">${item.filesDeleted ? "" : `<button class="btn tiny danger-soft" type="button" data-deleted-purge="${esc(id)}">删除文件</button>`}<button class="btn tiny danger-soft" type="button" data-deleted-remove="${esc(id)}">移除记录</button></div></div>
   </article>`;
 }
 function renderTasks() {
@@ -432,12 +450,18 @@ function renderTasks() {
   if (bulkBar) bulkBar.classList.toggle("hidden", isDeletedView || app.selectedTasks.size === 0);
   const selTools = document.querySelector(".selection-tools");
   if (selTools) selTools.classList.toggle("hidden", isDeletedView);
+  const toolbarEl = $("deletedToolbar");
+  if (toolbarEl) {
+    toolbarEl.classList.toggle("hidden", !isDeletedView);
+    toolbarEl.innerHTML = isDeletedView
+      ? `<span class="deleted-toolbar-hint">已删除记录里可以查看文件名、保存目录、原始下载地址和文件状态</span><button class="btn tiny danger-soft" type="button" data-action="clear-deleted" ${deleted.length ? "" : "disabled"}>清空记录</button>`
+      : "";
+  }
   let html;
   if (isDeletedView) {
-    const toolbar = `<div class="deleted-toolbar"><span class="deleted-toolbar-hint">已删除记录里可以查看文件名、保存目录和原始下载地址</span><button class="btn tiny danger-soft" type="button" data-action="clear-deleted" ${deleted.length ? "" : "disabled"}>清空记录</button></div>`;
     if (!visible.length) {
-      html = `${toolbar}<div class="empty-state"><span class="empty-illustration">🗑</span><h3>暂无已删除记录</h3><p>删除任务后，记录会自动出现在这里，方便回看下载地址</p></div>`;
-    } else html = `${toolbar}${visible.map(deletedCardHtml).join("")}`;
+      html = `<div class="empty-state"><span class="empty-illustration">🗑</span><h3>暂无已删除记录</h3><p>删除任务后，记录会自动出现在这里，方便回看下载地址</p></div>`;
+    } else html = visible.map(deletedCardHtml).join("");
   } else if (!visible.length) {
     const message = tasks.length ? "没有符合当前筛选或搜索条件的任务" : "点击左侧“新建任务”，粘贴链接即可开始";
     html = `<div class="empty-state"><span class="empty-illustration">↓</span><h3>${tasks.length ? "没有找到任务" : "还没有下载任务"}</h3><p>${esc(message)}</p></div>`;
@@ -1566,6 +1590,20 @@ async function removeDeletedRecord(id, element) {
     await refreshState(false);
   }, "记录已移除");
 }
+async function purgeDeletedFiles(id, element) {
+  const item = (app.state.deletedTasks || []).find(entry => String(entry.id) === String(id));
+  const target = (item && (item.output || item.dir)) || "";
+  const { ok } = await askConfirm({
+    title: "删除下载文件",
+    message: `确定删除${target ? `「${target}」` : "该任务"}的本地文件吗？未完成任务的临时数据也会一并删除，此操作无法撤销。`,
+    confirmText: "删除文件", danger: true,
+  });
+  if (!ok) return;
+  await guard(element, async () => {
+    await api("/api/deleted/delete-files", { method: "POST", body: { ids: [String(id)] } });
+    await refreshState(false);
+  }, "下载文件已删除");
+}
 async function copyDeletedUrl(id, element) {
   const item = (app.state.deletedTasks || []).find(entry => String(entry.id) === String(id));
   if (!item || !item.url) { toast("没有可复制的下载地址", "error"); return; }
@@ -1713,6 +1751,8 @@ function bindEvents() {
     if (folderPath) { await loadFolders(folderPath.dataset.folderPath); return; }
     const deletedCopy = event.target.closest("[data-deleted-copy]");
     if (deletedCopy) { event.stopPropagation(); await copyDeletedUrl(deletedCopy.dataset.deletedCopy, deletedCopy); return; }
+    const deletedPurge = event.target.closest("[data-deleted-purge]");
+    if (deletedPurge) { event.stopPropagation(); await purgeDeletedFiles(deletedPurge.dataset.deletedPurge, deletedPurge); return; }
     const deletedRemove = event.target.closest("[data-deleted-remove]");
     if (deletedRemove) { event.stopPropagation(); await removeDeletedRecord(deletedRemove.dataset.deletedRemove, deletedRemove); return; }
     const actionElement = event.target.closest("[data-action]");

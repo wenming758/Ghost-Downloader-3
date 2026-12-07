@@ -665,7 +665,7 @@ class FnosWebPack(FeaturePack):
             if state.get("state") == "checking":
                 return self._pkgStatus(kind)
             state.update({"state": "checking", "error": ""})
-        self._runner.post(self._checkPkgTask, kind)
+        self._runner.submit(self._checkPkgTask(kind))
         return self._pkgStatus(kind)
 
     async def _checkPkgTask(self, kind: str) -> None:
@@ -703,7 +703,7 @@ class FnosWebPack(FeaturePack):
             self._setPkgState(kind, state="failed", error="程序目录不可写，无法在线升级")
             return False
         self._setPkgState(kind, state="downloading", progress=0.0, error="")
-        self._runner.post(self._upgradePkgTask, kind)
+        self._runner.submit(self._upgradePkgTask(kind))
         return True
 
     async def _upgradePkgTask(self, kind: str) -> None:
@@ -763,6 +763,8 @@ class FnosWebPack(FeaturePack):
             shutil.copytree(features, destination)
         if kind == "core":
             (staging / "CORE_VERSION").write_text(str(version or ""), encoding="utf-8")
+            # 核心包自带的上游 VERSION 是内核版本，需保留飞牛程序版本号。
+            (staging / "VERSION").write_text(PACKAGE_VERSION, encoding="utf-8")
         backup = EXECUTABLE_DIR.parent / f"bin_backup_{int(time.time())}"
         EXECUTABLE_DIR.rename(backup)
         staging.rename(EXECUTABLE_DIR)
@@ -866,6 +868,46 @@ class FnosWebPack(FeaturePack):
         tasks = self._loadDeletedTasks()
         tasks[:] = [item for item in tasks if str(item.get("id")) not in idSet]
         self._saveDeletedTasks()
+
+    def _deleteDeletedFiles(self, ids: list[str]) -> dict:
+        """删除已删除任务记录对应的本地文件（含未完成任务的部分数据）。"""
+        import shutil
+        idSet = {str(item) for item in ids if str(item)}
+        if not idSet:
+            raise ApiError("请指定记录")
+        roots = authorizedRoots()
+        tasks = self._loadDeletedTasks()
+        errors = []
+        changed = False
+        for item in tasks:
+            if str(item.get("id")) not in idSet or item.get("filesDeleted"):
+                continue
+            raw = str(item.get("output") or "")
+            if not raw or not Path(raw).is_absolute():
+                errors.append(f"{item.get('name') or '未命名任务'}：记录缺少有效的保存路径")
+                continue
+            try:
+                target = Path(raw).resolve()
+                if any(target == root for root in roots):
+                    raise ApiError("不能删除授权根目录")
+                if not containedBy(target, roots):
+                    raise ApiError("该路径未授权，请在应用设置的“可访问文件”中添加")
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.is_file():
+                    target.unlink()
+                sidecar = Path(f"{target}.ghd")
+                if sidecar.is_file():
+                    sidecar.unlink()
+                item["filesDeleted"] = True
+                changed = True
+            except Exception as e:
+                errors.append(f"{item.get('name') or '未命名任务'}：{e}")
+        if changed:
+            self._saveDeletedTasks()
+        if errors:
+            raise ApiError("部分文件删除失败：" + "；".join(errors))
+        return {"ok": True}
 
     def _stateSnapshot(self, roots: list[Path], defaultDir: str) -> dict:
         return {
@@ -1701,6 +1743,13 @@ class FnosWebPack(FeaturePack):
             ids = [str(item) for item in rawIds if str(item)] if isinstance(rawIds, list) else []
             await self._onUiThread(self._deleteDeletedRecords, ids)
             return 200, {"ok": True}
+        if method == "POST" and path == "/api/deleted/delete-files":
+            rawIds = payload.get("ids")
+            if rawIds is None:
+                rawIds = [payload.get("id", "")]
+            ids = [str(item) for item in rawIds if str(item)] if isinstance(rawIds, list) else []
+            result = await self._onUiThread(self._deleteDeletedFiles, ids)
+            return 200, result
         raise ApiError("接口不存在", 404)
 
     async def _receiveUpload(self, reader, query, length: int) -> tuple[int, dict]:
