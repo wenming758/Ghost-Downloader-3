@@ -7,7 +7,7 @@ import math
 import os
 import re
 import time
-from enum import Enum
+from enum import Enum, auto
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,7 +23,7 @@ from app.services.category_service import Category
 from app.services.plan import Plan, PlanAction
 from app.services.task_draft import TaskDraft
 from app.services.task_service import NameConflictChoice
-from app.services.update_service import UpdateService
+from app.services.update_service import UpdateService, UpdateState as BaseUpdateState
 from app.sources import Repo, fetchFile
 import app.sources as sourcesModule
 import app.services.update_service as updateModule
@@ -120,10 +120,9 @@ STATIC_FILES = {
 
 
 class FnosUpdateService(UpdateService):
-    class UpdateState(UpdateService.UpdateState):
-        PASSIVE = "passive"
-        FAILED = "failed"
-        APPLIED = "applied"
+    class UpdateState(BaseUpdateState):
+        PASSIVE = auto()
+        APPLIED = auto()
 
     async def _check(self) -> None:
         await super()._check()
