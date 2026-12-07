@@ -6,8 +6,9 @@ import json
 import math
 import os
 import re
+import threading
 import time
-from enum import Enum, auto
+from enum import Enum
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,7 +24,7 @@ from app.services.category_service import Category
 from app.services.plan import Plan, PlanAction
 from app.services.task_draft import TaskDraft
 from app.services.task_service import NameConflictChoice
-from app.services.update_service import UpdateService, UpdateState as BaseUpdateState
+from app.services.update_service import UpdateService
 from app.sources import Repo, fetchFile
 import app.sources as sourcesModule
 import app.services.update_service as updateModule
@@ -120,9 +121,15 @@ STATIC_FILES = {
 
 
 class FnosUpdateService(UpdateService):
-    class UpdateState(BaseUpdateState):
-        PASSIVE = auto()
-        APPLIED = auto()
+    # 基类 UpdateState 是带成员的 IntEnum，Python 不允许子类继承扩展，
+    # 因此这里不再新增状态，复用基类的 IDLE/READY/FAILED 等状态。
+
+    def __init__(self, coroutineRunner) -> None:
+        super().__init__(coroutineRunner)
+        self._appliedCache = None
+        self._lastApplyError = ""
+        self._applyLock = threading.Lock()
+        self._applyRunning = False
 
     async def _check(self) -> None:
         await super()._check()
@@ -236,19 +243,16 @@ class FnosUpdateService(UpdateService):
             self._requireReady()
             applied = self._applyCache()
             self._appliedCache = applied
-            # 标记为 applied，让前端可以明确区分"已应用完成"与"应用失败"。
-            self._emit("app", self.UpdateState.APPLIED, label=f"已升级到 {applied.version}")
+            logger.info("飞牛在线升级：已覆盖到 {}", applied.version)
             # 文件已覆盖，强制退出当前进程，由 supervisor 自动拉起新进程。
             self._restartApp()
-            # _restartApp 会 os._exit(0)，不会走到这里；保留 emit 仅作兜底。
-            self._emit("app", self.UpdateState.APPLIED, label="正在重启")
             return True
         except Exception as e:
             # 不再 raise，改为记录错误并 emit FAILED，避免被 _onUpdateChanged
             # 吞掉后后端状态机卡死在 FAILED 导致前端永远显示"正在覆盖程序文件"。
             self._lastApplyError = str(e)
             logger.warning("飞牛在线升级应用失败：{}", e)
-            self._emit("app", self.UpdateState.FAILED,
+            self._emit("app", updateModule.UpdateState.FAILED,
                        label="应用失败，可重新检测并下载",
                        error=updateModule.TaskError(str(e)))
             return False
