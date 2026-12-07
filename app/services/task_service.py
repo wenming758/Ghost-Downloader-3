@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-import copy
 from pathlib import Path
 from shutil import disk_usage
 from collections.abc import Callable
@@ -518,7 +517,11 @@ class TaskService:
             task.deletePlaceholders()
         self._cancelWork(task, finished=onStopped)
         self._store.remove(task.taskId)
-        self._deletedStore.add(copy.deepcopy(task))
+        # 直接归档原 task 对象（不 deepcopy：TaskStep 内部可能持有 asyncio.Future
+        # 等不可 pickle 对象，deepcopy 会失败）。取消工作后 task 状态已稳定，
+        # 后续被 UI 层引用是安全的。
+        task.isSeeding = False
+        self._deletedStore.add(task)
         self._flushSoon()
         self._deletedFlushSoon()
         self.taskRemoved.emit(task.taskId)
