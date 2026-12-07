@@ -380,6 +380,16 @@ input[type="range"] { accent-color: var(--purple); }
 .update-note { color: var(--muted); font-size: 11px; line-height: 1.6; }
 .release-link { font-size: 12px; font-weight: 650; text-decoration: none; }
 .release-link:hover { text-decoration: underline; }
+.update-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+.update-card { display: flex; flex-direction: column; gap: 10px; padding: 22px; }
+.update-card h3 { font-size: 18px; }
+.update-versions-line { margin: 0; color: var(--muted); }
+.update-versions-line strong { color: inherit; font-size: 17px; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.update-link { align-self: flex-start; color: #4b6bff; font-size: 13px; font-weight: 650; text-decoration: none; }
+.update-link:hover { text-decoration: underline; }
+.update-progress { height: 8px; border-radius: 999px; background: #ececf6; overflow: hidden; }
+.update-progress-bar { width: 0; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #8b6cf5, #5aa0ff); transition: width .3s ease; }
 
 .toast-region { position: fixed; z-index: 250; right: 22px; bottom: 22px; display: flex; flex-direction: column; align-items: flex-end; gap: 9px; pointer-events: none; }
 .toast { width: min(390px, calc(100vw - 32px)); padding: 12px 15px; border: 2px solid #cfc3e9; border-radius: 14px; background: #fff; color: var(--ink); box-shadow: 0 6px 0 #3e315d12, 0 14px 35px #3c2f5e26; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; animation: toast-in .2s ease-out; }

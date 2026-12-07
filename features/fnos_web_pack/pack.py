@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import json
 import math
 import os
@@ -25,7 +26,7 @@ from app.services.plan import Plan, PlanAction
 from app.services.task_draft import TaskDraft
 from app.services.task_service import NameConflictChoice
 from app.services.update_service import UpdateService
-from app.sources import Repo, fetchFile
+from app.sources import Repo, fetchFile, fetchReleaseAsset
 import app.sources as sourcesModule
 import app.services.update_service as updateModule
 
@@ -77,6 +78,22 @@ def packageVersion() -> str:
 # Web 层显示和比较飞牛包修订号，不修改上游内核二进制。
 PACKAGE_VERSION = packageVersion()
 updateModule.VERSION = PACKAGE_VERSION
+
+
+def coreVersion() -> str:
+    """内置上游内核版本，由构建脚本写入 CORE_VERSION 文件。"""
+    candidates = [EXECUTABLE_DIR / "CORE_VERSION", Path(os.environ.get("TRIM_APPDEST", "")) / "CORE_VERSION"]
+    for versionFile in candidates:
+        try:
+            value = versionFile.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+        except OSError:
+            continue
+    return VERSION
+
+
+CORE_VERSION = coreVersion()
 
 
 def packageVersionKey(value: str) -> tuple[tuple[int, int, int], int]:
@@ -161,11 +178,11 @@ class FnosUpdateService(UpdateService):
         else:
             self._emit("app", info.state, latestVersion=latest)
 
-    async def _fetchVersions(self) -> dict | None:
+    async def _fetchVersions(self, repoName: str | None = None) -> dict | None:
         # 飞牛版不依赖上游镜像配置，自备多个国内可达源并发竞速：
         # 取成功结果里版本号最高的，避免某源（如 CDN）缓存旧版本造成“检测不到更新”；
         # 一旦拿到比当前新的版本就立即返回，无需等待慢源。全部失败才返回 None。
-        name = updateModule.APP_REPO.name
+        name = repoName or updateModule.APP_REPO.name
         candidates = [
             ("jsdelivr", f"https://cdn.jsdelivr.net/gh/{name}@main/versions.json", False),
             ("ghproxy",
@@ -523,6 +540,12 @@ class FnosWebPack(FeaturePack):
         self._updates.changed.connect(self._onUpdateChanged)
         self._runtimeStates = {}
         self._deletedTasks = None
+        self._pkgLock = threading.Lock()
+        self._pkgStates = {
+            kind: {"checked": False, "latest": "", "rawLatest": "", "asset": {},
+                   "state": "idle", "progress": 0.0, "error": ""}
+            for kind in self.UPDATE_KINDS
+        }
 
     async def activate(self) -> None:
         # FeatureService.register 注入的是 TaskService.add 和 FeatureService.parse 的绑定方法。
@@ -542,8 +565,6 @@ class FnosWebPack(FeaturePack):
             self._handleClient, "0.0.0.0", port, limit=65536,
         )
         logger.info("飞牛原生 Web 界面已监听端口 {}", port)
-        if cfg.shouldCheckUpdateAtStartup.value:
-            self._updates.check()
 
     def _createDraft(self):
         if self._draft is None:
@@ -586,23 +607,167 @@ class FnosWebPack(FeaturePack):
             return
         self._updateInfo = info
 
-    def _updateStatus(self) -> dict:
-        info = getattr(self, "_updateInfo", None)
-        remoteApp = self._updates._versionsData.get("app", {})
-        latest = (info.latestVersion if info else "") or str(
-            remoteApp.get("displayVersion") or displayPackageVersion(remoteApp.get("version", ""))
-        )
-        return {
-            "current": PACKAGE_VERSION,
-            "latest": latest,
-            "checked": bool(self._updates._versionsData),
-            "state": info.state.name.lower() if info else "idle",
-            "progress": info.progress if info else 0,
-            "error": str(info.error) if info and info.error else "",
-            "hasUpdate": bool(latest) and isPackageNewer(PACKAGE_VERSION, latest),
-            "canSelfUpdate": self._updates.canSelfUpdate(),
+    # ---------- 检测更新（核心 / 程序） ----------
+    UPDATE_KINDS = {
+        "core": {
+            "repo": "XiaoYouChR/Ghost-Downloader-3",
+            "source": "https://github.com/XiaoYouChR/Ghost-Downloader-3/releases",
+            "title": "核心更新",
+        },
+        "program": {
+            "repo": "wenming758/Ghost-Downloader-3",
             "source": "https://github.com/wenming758/Ghost-Downloader-3/releases",
+            "title": "程序更新",
+        },
+    }
+
+    def _currentVersionOf(self, kind: str) -> str:
+        return CORE_VERSION if kind == "core" else PACKAGE_VERSION
+
+    def _pkgStatus(self, kind: str) -> dict:
+        with self._pkgLock:
+            state = dict(self._pkgStates[kind])
+        config = self.UPDATE_KINDS[kind]
+        current = self._currentVersionOf(kind)
+        latest = str(state.get("latest", ""))
+        return {
+            "kind": kind,
+            "title": config["title"],
+            "current": current,
+            "latest": latest,
+            "checked": bool(state.get("checked")),
+            "state": state.get("state", "idle"),
+            "progress": round(float(state.get("progress", 0.0)), 1),
+            "error": str(state.get("error", "")),
+            "hasUpdate": bool(latest) and isPackageNewer(current, latest),
+            "canSelfUpdate": self._canReplaceCore(),
+            "source": config["source"],
         }
+
+    def _updatesStatus(self) -> dict:
+        return {kind: self._pkgStatus(kind) for kind in self.UPDATE_KINDS}
+
+    def _canReplaceCore(self) -> bool:
+        try:
+            return os.access(EXECUTABLE_DIR, os.W_OK) and os.access(EXECUTABLE_DIR.parent, os.W_OK)
+        except OSError:
+            return False
+
+    def _setPkgState(self, kind: str, **changes) -> None:
+        with self._pkgLock:
+            self._pkgStates[kind].update(changes)
+
+    def _startPkgCheck(self, kind: str) -> dict:
+        if kind not in self.UPDATE_KINDS:
+            raise ApiError("未知的更新类型")
+        with self._pkgLock:
+            state = self._pkgStates[kind]
+            if state.get("state") == "checking":
+                return self._pkgStatus(kind)
+            state.update({"state": "checking", "error": ""})
+        self._runner.post(self._checkPkgTask, kind)
+        return self._pkgStatus(kind)
+
+    async def _checkPkgTask(self, kind: str) -> None:
+        config = self.UPDATE_KINDS.get(kind)
+        if config is None:
+            return
+        try:
+            data = await self._updates._fetchVersions(config["repo"])
+        except Exception as e:
+            self._setPkgState(kind, state="failed", error=f"检查更新失败：{e}")
+            return
+        if not isinstance(data, dict):
+            self._setPkgState(kind, checked=True, state="failed",
+                              error="无法连接更新服务器，请检查网络后重试")
+            return
+        appData = data.get("app") or {}
+        rawLatest = str(appData.get("version", ""))
+        latest = str(appData.get("displayVersion") or displayPackageVersion(rawLatest))
+        asset = ((appData.get("full") or {}).get("Linux-x86_64") or {})
+        self._setPkgState(kind, checked=True, state="idle", error="", latest=latest,
+                          rawLatest=rawLatest, asset=asset, progress=0.0)
+
+    def _startPkgUpgrade(self, kind: str) -> bool:
+        if kind not in self.UPDATE_KINDS:
+            raise ApiError("未知的更新类型")
+        with self._pkgLock:
+            state = self._pkgStates[kind]
+            if state.get("state") in {"checking", "downloading", "applying"}:
+                return False
+            rawLatest = str(state.get("rawLatest", ""))
+            asset = dict(state.get("asset") or {})
+        if not rawLatest or not asset.get("file"):
+            raise ApiError("请先检测更新")
+        if not self._canReplaceCore():
+            self._setPkgState(kind, state="failed", error="程序目录不可写，无法在线升级")
+            return False
+        self._setPkgState(kind, state="downloading", progress=0.0, error="")
+        self._runner.post(self._upgradePkgTask, kind)
+        return True
+
+    async def _upgradePkgTask(self, kind: str) -> None:
+        with self._pkgLock:
+            state = dict(self._pkgStates[kind])
+        config = self.UPDATE_KINDS[kind]
+        rawLatest = str(state.get("rawLatest", ""))
+        asset = dict(state.get("asset") or {})
+        target = APP_DATA_DIR / "updates" / str(asset.get("file"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            expected = str(asset.get("sha256") or "")
+            if target.exists() and expected and self._fileSha256(target) != expected:
+                target.unlink(missing_ok=True)
+            if not target.exists():
+                tag = rawLatest if rawLatest.startswith("v") else f"v{rawLatest}"
+                await fetchReleaseAsset(
+                    Repo(config["repo"]), tag, str(asset["file"]), target,
+                    onProgress=lambda ratio: self._setPkgState(
+                        kind, progress=round(max(0.0, min(1.0, float(ratio or 0))) * 100, 1)),
+                )
+            if expected and self._fileSha256(target) != expected:
+                target.unlink(missing_ok=True)
+                raise RuntimeError("更新包校验失败，请重试")
+            self._setPkgState(kind, state="applying", progress=100.0)
+            await asyncio.to_thread(self._applyPackage, target, rawLatest, kind)
+        except Exception as e:
+            logger.warning("{}失败：{}", config["title"], e)
+            self._setPkgState(kind, state="failed", error=str(e))
+
+    @staticmethod
+    def _fileSha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _applyPackage(self, tarPath: Path, version: str, kind: str) -> None:
+        import shutil
+        import tarfile
+        staging = EXECUTABLE_DIR.parent / "bin_new_pkg"
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tarPath, "r:xz") as archive:
+            try:
+                archive.extractall(staging, filter="fully_trusted")
+            except TypeError:
+                archive.extractall(staging)
+        # 保留飞牛 Web 功能包（检测更新页、上传逻辑都在其中），避免被上游包覆盖丢失。
+        features = EXECUTABLE_DIR / "features" / "fnos_web_pack"
+        if features.is_dir():
+            destination = staging / "features" / "fnos_web_pack"
+            if destination.exists():
+                shutil.rmtree(destination, ignore_errors=True)
+            shutil.copytree(features, destination)
+        if kind == "core":
+            (staging / "CORE_VERSION").write_text(str(version or ""), encoding="utf-8")
+        backup = EXECUTABLE_DIR.parent / f"bin_backup_{int(time.time())}"
+        EXECUTABLE_DIR.rename(backup)
+        staging.rename(EXECUTABLE_DIR)
+        logger.info("更新已应用（{} {}），准备重启", kind, version)
+        self._restartApp()
 
     def _categoriesData(self) -> list[dict]:
         return [
@@ -709,7 +874,8 @@ class FnosWebPack(FeaturePack):
             "deletedTasks": self._loadDeletedTasks(),
             "roots": [str(path) for path in roots],
             "defaultDir": defaultDir,
-            "update": self._updateStatus(),
+            "updates": self._updatesStatus(),
+            "coreVersion": CORE_VERSION,
             "currentSpeed": self._speedMeter.currentSpeed,
             "speed": self._speedMeter.currentSpeed,
             "runningCount": self._taskService.runningCount(),
@@ -1469,21 +1635,14 @@ class FnosWebPack(FeaturePack):
             return {"ok": True, "runtime": self._runtimeData(runtime)}
         raise ApiError("不支持的运行时操作")
 
-    def _applyUpdate(self) -> bool:
-        if not self._updates.apply():
-            raise ApiError("更新尚未下载完成，或当前版本不支持在线升级")
-        from PySide6.QtCore import QCoreApplication, QTimer
-        QTimer.singleShot(1000, QCoreApplication.quit)
-        return True
-
     async def _api(self, method: str, path: str, query: dict, payload: dict) -> tuple[int, dict]:
         if method == "GET" and path == "/api/state":
             return 200, await self._state()
         if method == "GET" and path == "/api/folders":
             includeFiles = query.get("files", [""])[0].lower() in {"1", "true"}
             return 200, self._folderListing(query.get("path", [""])[0], includeFiles)
-        if method == "GET" and path == "/api/update":
-            return 200, self._updateStatus()
+        if method == "GET" and path == "/api/updates":
+            return 200, self._updatesStatus()
         if method == "GET" and path == "/api/draft":
             return 200, await self._getDraft()
         if method == "GET" and path == "/api/tasks/detail":
@@ -1527,15 +1686,11 @@ class FnosWebPack(FeaturePack):
             if action in {"probe", "install", "delete"}:
                 return 200, await self._runtimeAction(action, payload)
         if method == "POST" and path == "/api/update/check":
-            self._updates.check()
-            return 202, self._updateStatus()
-        if method == "POST" and path == "/api/update/download":
-            if not self._updates.canSelfUpdate():
-                raise ApiError("程序目录不可写，无法在线升级", 403)
-            self._updates.download("app")
-            return 202, self._updateStatus()
+            kind = str(payload.get("kind", "program"))
+            return 202, self._startPkgCheck(kind)
         if method == "POST" and path == "/api/update/apply":
-            return 200, {"ok": await self._onUiThread(self._applyUpdate), "message": "正在完成升级并重启"}
+            kind = str(payload.get("kind", "program"))
+            return 200, {"ok": self._startPkgUpgrade(kind), "updates": self._updatesStatus()}
         if method == "POST" and path == "/api/deleted/clear":
             await self._onUiThread(self._clearDeletedTasks)
             return 200, {"ok": True}

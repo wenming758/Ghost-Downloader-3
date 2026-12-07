@@ -18,11 +18,12 @@ const PAGE_INFO = {
   tasks: ["下载任务", "每一份期待，都稳稳下载"],
   new: ["新建任务", "解析链接，调整选项，然后开始下载"],
   runtimes: ["运行时", "保持下载组件健康运行"],
+  updates: ["检测更新", "分别检查核心与飞牛程序版本"],
   settings: ["设置", "让 Ghost 按你的方式工作"],
 };
 
 const app = {
-  state: { tasks: [], deletedTasks: [], roots: [], categories: [], packs: [], update: {}, plan: {}, currentSpeed: 0 },
+  state: { tasks: [], deletedTasks: [], roots: [], categories: [], packs: [], updates: {}, plan: {}, currentSpeed: 0 },
   page: "tasks",
   taskFilter: "all",
   sortKey: "createdAt",
@@ -32,8 +33,6 @@ const app = {
   stateLoaded: false,
   stateError: "",
   stateTick: 0,
-  updateAutoApply: false,
-  updateApplying: false,
   detailId: "",
   detail: null,
   detailLoading: false,
@@ -226,17 +225,7 @@ async function refreshState(silent = true) {
     app.selectedTasks.forEach(id => { if (!existing.has(id)) app.selectedTasks.delete(id); });
     renderHeader();
     renderTasks();
-    // 在线升级触发后端退出重启；后端一旦恢复响应（state 不再是下载/就绪态），
-    // 说明覆盖重启已完成，立即解除“正在覆盖”UI 态，避免页面永久卡在重启提示。
-    if (app.updateApplying) {
-      const ust = (app.state.update && app.state.update.state) || "idle";
-      if (!["checking", "downloading", "ready"].includes(ust)) {
-        app.updateApplying = false;
-        app.updateAutoApply = false;
-      }
-    }
-    renderUpdate();
-    if (app.updateAutoApply) void continueAutomaticUpdate();
+    if (app.page === "updates") renderUpdates();
     if (app.page === "settings") renderCategories();
     app.stateTick += 1;
     if (app.detailId && app.stateTick % 2 === 0 && !app.detailLoading && !$("editDialog").open) loadTaskDetail(app.detailId, true);
@@ -336,6 +325,7 @@ function navigate(page) {
     if (!$("draftDir").value) $("draftDir").value = app.state.defaultDir || "";
     loadDraft();
   } else if (page === "runtimes") loadRuntimes();
+  else if (page === "updates") renderUpdates();
   else if (page === "settings") loadSettings();
 }
 function renderLoadError(id, message, retryAction) {
@@ -1332,6 +1322,8 @@ function renderSettings() {
   const groups = new Map();
   for (const item of app.configItems) {
     if (isCategoryConfig(item) || isRecentProxyConfig(item)) continue;
+    // 检测更新已集中到独立页面，设置里不再提供“启动时检查更新”。
+    if (normalizeKey(item.key) === "checkupdateatstartup") continue;
     if (!groups.has(item.group)) groups.set(item.group, []);
     groups.get(item.group).push(item);
   }
@@ -1491,96 +1483,71 @@ async function resetCategories(button) {
   }, "已恢复默认分类");
 }
 
-function renderUpdate() {
-  const update = app.state.update || {};
-  $("currentVersion").textContent = versionText(update.current || app.state.version);
-  $("latestVersion").textContent = update.latest ? versionText(update.latest) : "待检测";
+const UPDATE_KIND_LABEL = { core: "核心", program: "程序" };
+
+function updateStatusText(update) {
   const state = update.state || "idle";
-  const applying = app.updateApplying;
-  // applied 状态表示后端已成功覆盖并重启，前端直接复位所有 UI 标记。
-  if (state === "applied") {
-    app.updateAutoApply = false;
-    app.updateApplying = false;
-  }
   const messages = {
-    idle: update.hasUpdate ? "发现新版本，可以直接升级。" : update.checked ? "已检测完成，当前没有可用的新版本。" : "点击“检查更新”获取最新版本。",
-    checking: "正在连接 GitHub 检查更新…", available: "发现新版本，可以直接升级。",
+    idle: update.hasUpdate ? "发现新版本，可直接升级。" : update.checked ? "已是最新版本。" : "点击“检测更新”获取最新版本。",
+    checking: "正在连接 GitHub 检测更新…",
     downloading: `正在下载更新… ${Math.round(Number(update.progress) || 0)}%`,
-    ready: applying ? "下载完成，正在覆盖程序文件并重启…" : "更新已下载，点击“立即升级”即可覆盖并重启。",
-    applied: "升级已完成，程序已重启。",
+    applying: "下载完成，正在覆盖程序文件并重启…",
     failed: `更新失败：${update.error || "请稍后重试"}`,
   };
-  $("updateStatus").textContent = update.error ? `操作失败：${update.error}` : messages[state] || `当前状态：${state}`;
-  $("updateProgressWrap").classList.toggle("hidden", state !== "downloading" && !applying && state !== "applied");
-  $("updateProgress").style.width = `${(state === "downloading" || state === "applied") ? 100 : applying ? 100 : clamp(update.progress, 0, 100)}%`;
-  const canUpgrade = state === "ready" || (update.hasUpdate && !["checking", "downloading", "applied"].includes(state));
-  $("downloadUpdateBtn").classList.toggle("hidden", !canUpgrade || app.updateAutoApply || state === "applied");
-  $("downloadUpdateBtn").textContent = state === "failed" ? "重试立即升级" : "立即升级";
-  $("downloadUpdateBtn").disabled = update.canSelfUpdate === false;
-  $("downloadUpdateBtn").title = update.canSelfUpdate === false ? "程序目录不可写，无法在线升级" : "";
-  $("checkUpdateBtn").disabled = state === "checking" || state === "downloading" || applying || state === "applied";
-  $("updateBtn").textContent = app.updateAutoApply && state === "downloading" ? "升级中" : update.hasUpdate ? "发现新版本" : "检查更新";
+  return messages[state] || `当前状态：${state}`;
 }
-async function updateAction(action, button) {
-  return await guard(button, async () => {
-    const data = await api(`/api/update/${action}`, { method: "POST", body: {} });
-    app.state.update = { ...app.state.update, ...data };
-    renderUpdate();
-    if (action === "apply") {
-      // 强制关闭对话框，避免 UI 卡住。后端 _restartApp 会让 supervisor
-      // 在旧进程退出后自动拉起新进程，前端用 8 秒后 location.reload() 等待。
-      app.updateAutoApply = false;
-      app.updateApplying = false;
-      $("updateStatus").textContent = "升级已完成，正在重启程序…";
-      closeDialog("updateDialog");
-      setTimeout(() => { location.reload(); }, 8000);
+
+function renderUpdates() {
+  const updates = app.state.updates || {};
+  for (const kind of ["core", "program"]) {
+    const update = updates[kind] || {};
+    const currentEl = $(`${kind}Current`);
+    if (currentEl) currentEl.textContent = versionText(update.current || "");
+    const latestEl = $(`${kind}Latest`);
+    if (latestEl) latestEl.textContent = update.latest ? versionText(update.latest) : "--";
+    const statusEl = $(`${kind}UpdateStatus`);
+    if (statusEl) statusEl.textContent = updateStatusText(update);
+    const state = update.state || "idle";
+    const active = ["checking", "downloading", "applying"].includes(state);
+    const progressWrap = $(`${kind}ProgressWrap`);
+    if (progressWrap) progressWrap.classList.toggle("hidden", !["downloading", "applying"].includes(state));
+    const progressBar = $(`${kind}Progress`);
+    if (progressBar) progressBar.style.width = `${state === "applying" ? 100 : clamp(Number(update.progress) || 0, 0, 100)}%`;
+    const checkBtn = $(`${kind}CheckBtn`);
+    if (checkBtn) checkBtn.disabled = active;
+    const upgradeBtn = $(`${kind}UpgradeBtn`);
+    if (upgradeBtn) {
+      upgradeBtn.classList.toggle("hidden", !update.hasUpdate || active);
+      upgradeBtn.disabled = update.canSelfUpdate === false;
+      upgradeBtn.title = update.canSelfUpdate === false ? "程序目录不可写，无法在线升级" : "";
+      upgradeBtn.textContent = state === "failed" ? "重试立即升级" : "立即升级";
     }
-    return data;
-  }, action === "check" ? "已开始检查更新" : action === "download" ? "已开始下载更新" : "");
-}
-async function continueAutomaticUpdate() {
-  if (!app.updateAutoApply || app.updateApplying) return;
-  const update = app.state.update || {};
-  const state = update.state || "idle";
-  if (state === "applied") {
-    // 后端已成功重启，前端复位所有 UI 标记，让用户看到"升级已完成"。
-    app.updateAutoApply = false;
-    app.updateApplying = false;
-    renderUpdate();
-    return;
-  }
-  if (update.error || state === "failed") {
-    app.updateAutoApply = false;
-    renderUpdate();
-    return;
-  }
-  if (state !== "ready") return;
-  app.updateApplying = true;
-  renderUpdate();
-  const result = await updateAction("apply", null);
-  if (result === undefined) {
-    app.updateAutoApply = false;
-    app.updateApplying = false;
-    renderUpdate();
   }
 }
-async function upgradeNow(button) {
-  if (app.updateAutoApply) return;
-  const state = app.state.update?.state || "idle";
+
+async function checkUpdateKind(kind, button) {
+  await guard(button, async () => {
+    const data = await api("/api/update/check", { method: "POST", body: { kind } });
+    app.state.updates = { ...(app.state.updates || {}), [kind]: data };
+    renderUpdates();
+  }, "已开始检测更新");
+}
+
+async function applyUpdateKind(kind, button) {
+  const label = UPDATE_KIND_LABEL[kind] || "程序";
   const { ok } = await askConfirm({
-    title: "立即升级并重启",
-    message: "将自动下载更新并显示进度，完成后直接覆盖程序文件和 Web 组件，然后重启 Ghost-Downloader。任务与配置会保留，无需重新安装 fpk。确定现在升级吗？",
+    title: `立即升级${label}`,
+    message: kind === "core"
+      ? "将从上游 Ghost-Downloader 官方 Release 下载内核并覆盖程序文件，完成后自动重启。任务与配置会保留，确定现在升级吗？"
+      : "将从你的 GitHub Release 下载程序包并覆盖程序文件，完成后自动重启。任务与配置会保留，确定现在升级吗？",
     confirmText: "立即升级", danger: true,
   });
   if (!ok) return;
-  app.updateAutoApply = true;
-  app.updateApplying = false;
-  if (state === "ready") { await continueAutomaticUpdate(); return; }
-  const result = await updateAction("download", button);
-  if (result === undefined) {
-    app.updateAutoApply = false;
-    renderUpdate();
-  }
+  await guard(button, async () => {
+    const data = await api("/api/update/apply", { method: "POST", body: { kind } });
+    if (data.updates) app.state.updates = data.updates;
+    renderUpdates();
+  }, "开始下载更新，完成后会自动重启");
 }
 
 async function clearDeleted(element) {
@@ -1666,9 +1633,10 @@ async function handleAction(action, element) {
       closeDialog("assignCategoryDialog");
       break;
     }
-    case "open-update": openDialog("updateDialog"); renderUpdate(); await updateAction("check", element); break;
-    case "check-update": await updateAction("check", element); break;
-    case "upgrade-now": await upgradeNow(element); break;
+    case "check-core": await checkUpdateKind("core", element); break;
+    case "check-program": await checkUpdateKind("program", element); break;
+    case "apply-core": await applyUpdateKind("core", element); break;
+    case "apply-program": await applyUpdateKind("program", element); break;
     case "clear-deleted": await clearDeleted(element); break;
     default: break;
   }
@@ -1846,7 +1814,7 @@ async function init() {
   renderDailyGreeting(true);
   renderHeader();
   renderTasks();
-  renderUpdate();
+  renderUpdates();
   navigate("tasks");
   await refreshState(false);
   ensureConfig().catch(error => toast(`设置读取失败：${error.message}`, "error"));

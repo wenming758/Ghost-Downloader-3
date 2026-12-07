@@ -19,6 +19,7 @@
         <button class="nav-item active" type="button" data-nav="tasks"><span class="nav-icon purple">↓</span><span>下载任务</span></button>
         <button class="nav-item" type="button" data-nav="new"><span class="nav-icon orange">＋</span><span>新建任务</span></button>
         <button class="nav-item" type="button" data-nav="runtimes"><span class="nav-icon green">▣</span><span>运行时</span></button>
+        <button class="nav-item" type="button" data-nav="updates"><span class="nav-icon blue">⇅</span><span>检测更新</span></button>
         <button class="nav-item" type="button" data-nav="settings"><span class="nav-icon pink">⚙</span><span>设置</span></button>
       </nav>
       <div class="sidebar-bottom">
@@ -34,7 +35,6 @@
         <div class="top-actions">
           <span id="connectionState" class="connection-state">正在连接</span>
           <span class="top-speed"><small>总速度</small><strong id="topSpeed">0 B/s</strong></span>
-          <button id="updateBtn" class="btn white" type="button" data-action="open-update"><span>↻</span> 检查更新</button>
         </div>
       </header>
 
@@ -106,6 +106,34 @@
           <div id="runtimeList" class="runtime-list"></div>
         </section>
 
+        <section class="page-panel" data-page-panel="updates">
+          <div class="page-heading"><div><span class="eyebrow">UPDATES</span><h2>检测更新</h2><p>分别检查 Ghost 核心与飞牛程序版本</p></div></div>
+          <div class="update-cards">
+            <article class="card update-card">
+              <h3>核心更新</h3>
+              <p class="update-versions-line">当前 <strong id="coreCurrent">—</strong> · 最新 <strong id="coreLatest">--</strong></p>
+              <p id="coreUpdateStatus" class="update-status">点击“检测更新”获取最新版本。</p>
+              <div id="coreProgressWrap" class="update-progress hidden"><div id="coreProgress" class="update-progress-bar"></div></div>
+              <div class="update-actions">
+                <button id="coreCheckBtn" class="btn secondary" type="button" data-action="check-core">检测更新</button>
+                <button id="coreUpgradeBtn" class="btn primary hidden" type="button" data-action="apply-core">立即升级</button>
+              </div>
+              <a class="update-link" href="https://github.com/XiaoYouChR/Ghost-Downloader-3/releases" target="_blank" rel="noopener">GitHub 下载页 →</a>
+            </article>
+            <article class="card update-card">
+              <h3>程序更新</h3>
+              <p class="update-versions-line">当前 <strong id="programCurrent">—</strong> · 最新 <strong id="programLatest">--</strong></p>
+              <p id="programUpdateStatus" class="update-status">点击“检测更新”获取最新版本。</p>
+              <div id="programProgressWrap" class="update-progress hidden"><div id="programProgress" class="update-progress-bar"></div></div>
+              <div class="update-actions">
+                <button id="programCheckBtn" class="btn secondary" type="button" data-action="check-program">检测更新</button>
+                <button id="programUpgradeBtn" class="btn primary hidden" type="button" data-action="apply-program">立即升级</button>
+              </div>
+              <a class="update-link" href="https://github.com/wenming758/Ghost-Downloader-3/releases" target="_blank" rel="noopener">GitHub 下载页 →</a>
+            </article>
+          </div>
+        </section>
+
         <section class="page-panel" data-page-panel="settings">
           <div class="page-heading"><div><span class="eyebrow">PREFERENCES</span><h2>设置</h2><p>调整下载、网络与功能包选项</p></div><button id="saveConfigBtn" class="btn primary" type="button" data-action="save-config">保存更改 <span id="configDirtyCount" class="button-count hidden">0</span></button></div>
           <div class="settings-toolbar card"><label class="search-box"><span>⌕</span><input id="settingsSearch" type="search" placeholder="搜索设置组或配置名称" autocomplete="off"></label><span id="settingsHint">更改后请点击保存</span></div>
@@ -165,12 +193,6 @@
     <div class="modal-header"><div><h2>移动分类</h2><p>将选中任务移动到指定分类</p></div><button class="close-btn" type="button" data-close="assignCategoryDialog" aria-label="关闭">×</button></div>
     <div class="modal-body"><label class="field-label" for="assignCategorySelect">目标分类</label><select id="assignCategorySelect"></select></div>
     <div class="modal-footer"><button class="btn ghost" type="button" data-close="assignCategoryDialog">取消</button><button id="assignCategoryBtn" class="btn primary" type="button" data-action="assign-category">移动</button></div>
-  </dialog>
-
-  <dialog id="updateDialog" class="modal small-modal">
-    <div class="modal-header"><div><h2>程序更新</h2><p>GitHub Release · 应用内升级</p></div><button class="close-btn" type="button" data-close="updateDialog" aria-label="关闭">×</button></div>
-    <div class="modal-body"><div class="update-versions"><div><small>当前版本</small><strong id="currentVersion">—</strong></div><span>→</span><div><small>最新版本</small><strong id="latestVersion">待检测</strong></div></div><div id="updateStatus" class="update-status">点击“检查更新”获取最新版本。</div><div id="updateProgressWrap" class="progress-track hidden"><div id="updateProgress" class="progress-fill"></div></div><p class="update-note">应用更新会覆盖程序并重启服务，无需重新安装 fpk。</p><a class="release-link" href="https://github.com/wenming758/Ghost-Downloader-3/releases" target="_blank" rel="noopener noreferrer">打开 GitHub Releases ↗</a></div>
-    <div class="modal-footer"><button class="btn ghost" type="button" data-close="updateDialog">关闭</button><button id="checkUpdateBtn" class="btn secondary" type="button" data-action="check-update">检查更新</button><button id="downloadUpdateBtn" class="btn primary hidden" type="button" data-action="upgrade-now">立即升级</button></div>
   </dialog>
 
   <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="false"></div>
