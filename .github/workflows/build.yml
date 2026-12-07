@@ -615,7 +615,7 @@ jobs:
           path: Ghost-Downloader-v${{ env.VERSION }}-macOS-${{ matrix.architecture }}.dmg
 
   build-ubuntu:
-    needs: []
+    needs: [prepare]
     if: ${{ github.event.inputs.build_target == 'linux' || github.event.inputs.build_target == 'all' }}
     strategy:
       fail-fast: false
@@ -700,8 +700,7 @@ jobs:
 
       - name: Build with Nuitka
         run: |
-          VERSION=$(python3 -c "exec(open('app/config/constants.py').read()); print(VERSION)")
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "VERSION=${{ needs.prepare.outputs.version }}" >> "$GITHUB_ENV"
           uv run scripts/deploy.py
           chmod +x "dist/Ghost-Downloader-3.dist/Ghost-Downloader-3.bin"
 
