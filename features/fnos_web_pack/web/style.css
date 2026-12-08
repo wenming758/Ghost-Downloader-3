@@ -553,3 +553,20 @@ input[type="range"] { accent-color: var(--purple); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* 背景图透出：导航、顶栏、卡片、工具栏、分类栏统一使用半透明磨砂表面 */
+body { background-image: linear-gradient(rgba(246, 245, 251, .35), rgba(250, 248, 255, .45)), url("cartoon-background.svg"); }
+.sidebar { background: rgba(255, 255, 255, .52); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
+.topbar { background: rgba(246, 245, 251, .45); }
+.card { background: rgba(255, 255, 255, .56); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+.task-card:hover { background: rgba(255, 255, 255, .7); }
+.task-card.selected { background: rgba(252, 250, 255, .78); }
+.bulk-bar { background: rgba(238, 231, 255, .62); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.segmented { background: rgba(240, 237, 246, .7); }
+.settings-group > header { background: rgba(250, 248, 255, .62); }
+.category-row { background: rgba(255, 255, 255, .5); }
+.runtime-meta { background: rgba(247, 245, 251, .6); }
+.daily-greeting { background: rgba(255, 255, 255, .6); }
+.notice-card { background: rgba(234, 243, 253, .72); }
+.deleted-toolbar { background: rgba(255, 255, 255, .55); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.modal { background: rgba(255, 255, 255, .84); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }

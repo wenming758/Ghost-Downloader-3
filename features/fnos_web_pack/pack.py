@@ -800,6 +800,23 @@ class FnosWebPack(FeaturePack):
         logger.info("更新已应用（{} {}），准备重启", kind, version)
         self._restartApp()
 
+    def _restartApp(self) -> None:
+        # 强制退出当前进程，由 cmd_main.sh 的守护循环自动拉起新版本。
+        logger.info("飞牛在线升级：文件已覆盖，强制退出进程让 supervisor 重启…")
+        try:
+            self._stopSelf()
+        except BaseException as e:
+            logger.warning("停止自身失败：{}", e)
+        os._exit(0)
+
+    def _stopSelf(self) -> None:
+        import signal
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception as e:
+            logger.warning("发送 SIGTERM 失败：{}", e)
+
     def _categoriesData(self) -> list[dict]:
         return [
             categoryToDict(category)
