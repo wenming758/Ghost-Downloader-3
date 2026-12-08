@@ -194,6 +194,8 @@ input[type="range"] { accent-color: var(--purple); }
 .task-metrics > span { min-width: 0; }
 .task-metrics strong { color: #554c6d; font-weight: 650; }
 .task-speed { color: var(--blue); font-weight: 750; }
+.task-timing { display: flex; align-items: center; gap: 16px; margin: -2px 0 0; overflow: hidden; color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.task-timing strong { color: #554c6d; font-weight: 650; }
 .task-path { margin: 9px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
 .task-error { margin-top: 10px; padding: 8px 10px; border-radius: 9px; color: #b13f4b; background: var(--red-soft); font-size: 12px; line-height: 1.5; word-break: break-word; }
 .task-card-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding-top: 10px; border-top: 1px dashed var(--line); }
