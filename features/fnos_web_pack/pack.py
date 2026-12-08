@@ -36,6 +36,16 @@ updateModule.APP_REPO = Repo("wenming758/Ghost-Downloader-3")
 
 _origFetchReleaseAsset = sourcesModule.fetchReleaseAsset
 
+# 国内访问 GitHub Releases 经常超时，按顺序尝试多个加速镜像。
+MIRROR_PREFIXES = [
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+    "https://hk.gh-proxy.com/",
+    "https://ghproxy.monkeyray.net/",
+    "https://ghproxy.cxkpro.top/",
+]
+
 
 async def _fetchReleaseAssetMirror(repo, tag, asset, outputPath, onProgress=None):
     try:
@@ -43,12 +53,9 @@ async def _fetchReleaseAssetMirror(repo, tag, asset, outputPath, onProgress=None
     except Exception as exc:
         logger.warning("GitHub 直连下载失败，尝试镜像: {}", repr(exc))
         ghUrl = f"https://github.com/{repo.name}/releases/download/{tag}/{asset}"
-        mirrors = [
-            f"https://ghproxy.monkeyray.net/{ghUrl}",
-            f"https://ghproxy.cxkpro.top/{ghUrl}",
-        ]
         last = exc
-        for url in mirrors:
+        for prefix in MIRROR_PREFIXES:
+            url = f"{prefix}{ghUrl}"
             try:
                 await fetchFile(url, outputPath, onProgress=onProgress)
                 return url
@@ -720,11 +727,33 @@ class FnosWebPack(FeaturePack):
                 target.unlink(missing_ok=True)
             if not target.exists():
                 tag = rawLatest if rawLatest.startswith("v") else f"v{rawLatest}"
-                await fetchReleaseAsset(
-                    Repo(config["repo"]), tag, str(asset["file"]), target,
-                    onProgress=lambda ratio: self._setPkgState(
-                        kind, progress=round(max(0.0, min(1.0, float(ratio or 0))) * 100, 1)),
-                )
+                fileName = str(asset["file"])
+                ghUrl = f"https://github.com/{config['repo']}/releases/download/{tag}/{fileName}"
+                part = target.with_name(f"{fileName}.part")
+                urls = [ghUrl] + [f"{prefix}{ghUrl}" for prefix in MIRROR_PREFIXES]
+                lastError = None
+                for url in urls:
+                    try:
+                        if part.exists():
+                            part.unlink(missing_ok=True)
+                        self._setPkgState(kind, progress=0.0)
+                        await asyncio.wait_for(
+                            fetchFile(
+                                url, part,
+                                onProgress=lambda ratio: self._setPkgState(
+                                    kind, progress=round(max(0.0, min(1.0, float(ratio or 0))) * 100, 1)),
+                            ),
+                            timeout=1800,
+                        )
+                        lastError = None
+                        break
+                    except Exception as e:
+                        lastError = e
+                        logger.warning("更新包下载失败 {}: {}", url, repr(e))
+                if lastError is not None:
+                    raise RuntimeError(
+                        f"更新包下载失败（已尝试 GitHub 直连与 {len(MIRROR_PREFIXES)} 个镜像，请检查网络后重试）：{lastError}")
+                part.replace(target)
             if expected and self._fileSha256(target) != expected:
                 target.unlink(missing_ok=True)
                 raise RuntimeError("更新包校验失败，请重试")
