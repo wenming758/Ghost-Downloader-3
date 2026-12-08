@@ -1560,6 +1560,11 @@ function renderUpdates() {
       upgradeBtn.title = update.canSelfUpdate === false ? "程序目录不可写，无法在线升级" : "";
       upgradeBtn.textContent = state === "failed" ? "重试立即升级" : "立即升级";
     }
+    const link = $(`${kind}UpdateLink`);
+    if (link && update.source) {
+      link.href = update.source;
+      link.textContent = String(update.source).includes("github.com") ? "GitHub 下载页 →" : "本地更新页 →";
+    }
   }
 }
 

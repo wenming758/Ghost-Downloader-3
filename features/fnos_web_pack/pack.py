@@ -36,14 +36,14 @@ updateModule.APP_REPO = Repo("wenming758/Ghost-Downloader-3")
 
 _origFetchReleaseAsset = sourcesModule.fetchReleaseAsset
 
-# 国内访问 GitHub Releases 经常超时，按顺序尝试多个加速镜像。
+# 国内访问 GitHub Releases 经常超时，按实测可用性与速度排序尝试镜像。
 MIRROR_PREFIXES = [
-    "https://gh-proxy.com/",
     "https://ghfast.top/",
+    "https://ghproxy.cxkpro.top/",
+    "https://ghproxy.monkeyray.net/",
     "https://ghproxy.net/",
     "https://hk.gh-proxy.com/",
-    "https://ghproxy.monkeyray.net/",
-    "https://ghproxy.cxkpro.top/",
+    "https://gh-proxy.com/",
 ]
 
 
@@ -615,6 +615,12 @@ class FnosWebPack(FeaturePack):
         self._updateInfo = info
 
     # ---------- 检测更新（核心 / 程序） ----------
+    # 本地测试渠道（构建时由 build.py 注入）。为空表示程序更新走 GitHub Releases。
+    # 两个渠道仅更新地址不同，其余逻辑完全一致。
+    PROGRAM_CHANNEL_MANIFEST = ""
+    PROGRAM_CHANNEL_BASE = ""
+    PROGRAM_CHANNEL_PAGE = ""
+
     UPDATE_KINDS = {
         "core": {
             "repo": "XiaoYouChR/Ghost-Downloader-3",
@@ -630,6 +636,16 @@ class FnosWebPack(FeaturePack):
 
     def _currentVersionOf(self, kind: str) -> str:
         return CORE_VERSION if kind == "core" else PACKAGE_VERSION
+
+    def _channelPage(self, kind: str, fallback: str) -> str:
+        """程序更新的下载页链接：本地渠道优先，升级注入不完整时从下载地址推导。"""
+        if kind != "program":
+            return fallback
+        if self.PROGRAM_CHANNEL_PAGE:
+            return self.PROGRAM_CHANNEL_PAGE
+        if self.PROGRAM_CHANNEL_BASE:
+            return self.PROGRAM_CHANNEL_BASE.rstrip("/") + "/index.html"
+        return fallback
 
     def _pkgStatus(self, kind: str) -> dict:
         with self._pkgLock:
@@ -648,7 +664,7 @@ class FnosWebPack(FeaturePack):
             "error": str(state.get("error", "")),
             "hasUpdate": bool(latest) and isPackageNewer(current, latest),
             "canSelfUpdate": self._canReplaceCore(),
-            "source": config["source"],
+            "source": self._channelPage(kind, config["source"]),
         }
 
     def _updatesStatus(self) -> dict:
@@ -680,7 +696,11 @@ class FnosWebPack(FeaturePack):
         if config is None:
             return
         try:
-            data = await self._updates._fetchVersions(config["repo"])
+            if kind == "program" and self.PROGRAM_CHANNEL_MANIFEST:
+                data = await asyncio.to_thread(
+                    self._fetchManifestSync, self.PROGRAM_CHANNEL_MANIFEST)
+            else:
+                data = await self._updates._fetchVersions(config["repo"])
         except Exception as e:
             self._setPkgState(kind, state="failed", error=f"检查更新失败：{e}")
             return
@@ -692,8 +712,22 @@ class FnosWebPack(FeaturePack):
         rawLatest = str(appData.get("version", ""))
         latest = str(appData.get("displayVersion") or displayPackageVersion(rawLatest))
         asset = ((appData.get("full") or {}).get("Linux-x86_64") or {})
+        if kind == "program" and self.PROGRAM_CHANNEL_BASE and asset.get("file"):
+            asset = dict(asset)
+            asset["url"] = f"{self.PROGRAM_CHANNEL_BASE.rstrip('/')}/{asset['file']}"
         self._setPkgState(kind, checked=True, state="idle", error="", latest=latest,
                           rawLatest=rawLatest, asset=asset, progress=0.0)
+
+    @staticmethod
+    def _fetchManifestSync(url: str) -> dict:
+        import urllib.request
+        separator = "&" if "?" in url else "?"
+        request = urllib.request.Request(
+            f"{url}{separator}_t={int(time.time())}",
+            headers={"Cache-Control": "no-cache", "User-Agent": "GhostDownloader-fnos"},
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read().decode("utf-8"))
 
     def _startPkgUpgrade(self, kind: str) -> bool:
         if kind not in self.UPDATE_KINDS:
@@ -713,6 +747,40 @@ class FnosWebPack(FeaturePack):
         self._runner.submit(self._upgradePkgTask(kind))
         return True
 
+    async def _downloadUpdateFile(self, kind: str, url: str, part: Path) -> None:
+        """下载更新包；若镜像在收尾阶段卡住（进度 100% 但连接不结束），
+        连续 30 秒文件大小不再增长就主动中断，交由上层做 sha256 校验。"""
+        task = asyncio.create_task(fetchFile(
+            url, part,
+            onProgress=lambda ratio: self._setPkgState(
+                kind, progress=round(min(99.5, max(0.0, min(1.0, float(ratio or 0))) * 100), 1)),
+        ))
+        lastSize, idle = -1, 0
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=5)
+                if task in done:
+                    await task
+                    return
+                try:
+                    size = part.stat().st_size
+                except OSError:
+                    size = 0
+                if size > 0 and size == lastSize:
+                    idle += 5
+                else:
+                    idle, lastSize = 0, size
+                if idle >= 30:
+                    task.cancel()
+                    raise TimeoutError("下载停滞超过 30 秒")
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+
     async def _upgradePkgTask(self, kind: str) -> None:
         with self._pkgLock:
             state = dict(self._pkgStates[kind])
@@ -726,11 +794,15 @@ class FnosWebPack(FeaturePack):
             if target.exists() and expected and self._fileSha256(target) != expected:
                 target.unlink(missing_ok=True)
             if not target.exists():
-                tag = rawLatest if rawLatest.startswith("v") else f"v{rawLatest}"
                 fileName = str(asset["file"])
-                ghUrl = f"https://github.com/{config['repo']}/releases/download/{tag}/{fileName}"
                 part = target.with_name(f"{fileName}.part")
-                urls = [ghUrl] + [f"{prefix}{ghUrl}" for prefix in MIRROR_PREFIXES]
+                if asset.get("url"):
+                    # 本地测试渠道：直接从自建静态站点下载。
+                    urls = [str(asset["url"])]
+                else:
+                    tag = rawLatest if rawLatest.startswith("v") else f"v{rawLatest}"
+                    ghUrl = f"https://github.com/{config['repo']}/releases/download/{tag}/{fileName}"
+                    urls = [ghUrl] + [f"{prefix}{ghUrl}" for prefix in MIRROR_PREFIXES]
                 lastError = None
                 for url in urls:
                     try:
@@ -738,19 +810,20 @@ class FnosWebPack(FeaturePack):
                             part.unlink(missing_ok=True)
                         self._setPkgState(kind, progress=0.0)
                         await asyncio.wait_for(
-                            fetchFile(
-                                url, part,
-                                onProgress=lambda ratio: self._setPkgState(
-                                    kind, progress=round(max(0.0, min(1.0, float(ratio or 0))) * 100, 1)),
-                            ),
-                            timeout=1800,
-                        )
+                            self._downloadUpdateFile(kind, url, part), timeout=300)
                         lastError = None
                         break
                     except Exception as e:
                         lastError = e
                         logger.warning("更新包下载失败 {}: {}", url, repr(e))
+                        # 镜像流在收尾阶段卡住时，文件往往已完整写入，校验通过即可继续。
+                        if expected and part.exists() and self._fileSha256(part) == expected:
+                            logger.info("下载虽未正常结束，但文件校验通过，继续升级")
+                            lastError = None
+                            break
                 if lastError is not None:
+                    if asset.get("url"):
+                        raise RuntimeError(f"更新包下载失败（本地更新源不可用，请检查站点）：{lastError}")
                     raise RuntimeError(
                         f"更新包下载失败（已尝试 GitHub 直连与 {len(MIRROR_PREFIXES)} 个镜像，请检查网络后重试）：{lastError}")
                 part.replace(target)
@@ -783,13 +856,26 @@ class FnosWebPack(FeaturePack):
                 archive.extractall(staging, filter="fully_trusted")
             except TypeError:
                 archive.extractall(staging)
-        # 保留飞牛 Web 功能包（检测更新页、上传逻辑都在其中），避免被上游包覆盖丢失。
+        # 核心包来自上游，不含飞牛 Web 功能包；程序包自带，需要做渠道注入。
         features = EXECUTABLE_DIR / "features" / "fnos_web_pack"
-        if features.is_dir():
-            destination = staging / "features" / "fnos_web_pack"
+        destination = staging / "features" / "fnos_web_pack"
+        if kind == "core" and features.is_dir():
             if destination.exists():
                 shutil.rmtree(destination, ignore_errors=True)
             shutil.copytree(features, destination)
+        pack_file = destination / "pack.py"
+        if pack_file.is_file():
+            text = pack_file.read_text(encoding="utf-8")
+            text = text.replace(
+                'PROGRAM_CHANNEL_MANIFEST = ""',
+                f'PROGRAM_CHANNEL_MANIFEST = "{self.PROGRAM_CHANNEL_MANIFEST}"')
+            text = text.replace(
+                'PROGRAM_CHANNEL_BASE = ""',
+                f'PROGRAM_CHANNEL_BASE = "{self.PROGRAM_CHANNEL_BASE}"')
+            text = text.replace(
+                'PROGRAM_CHANNEL_PAGE = ""',
+                f'PROGRAM_CHANNEL_PAGE = "{self.PROGRAM_CHANNEL_PAGE}"')
+            pack_file.write_text(text, encoding="utf-8")
         if kind == "core":
             (staging / "CORE_VERSION").write_text(str(version or ""), encoding="utf-8")
             # 核心包自带的上游 VERSION 是内核版本，需保留飞牛程序版本号。
@@ -797,6 +883,13 @@ class FnosWebPack(FeaturePack):
         backup = EXECUTABLE_DIR.parent / f"bin_backup_{int(time.time())}"
         EXECUTABLE_DIR.rename(backup)
         staging.rename(EXECUTABLE_DIR)
+        # 启动脚本每次启动都会用 app/fnos_web_pack 覆盖数据目录里的 FeaturePack，
+        # 因此升级后必须同步，否则界面与升级逻辑仍是旧版本。
+        new_pack = EXECUTABLE_DIR / "features" / "fnos_web_pack"
+        public_pack = EXECUTABLE_DIR.parent / "fnos_web_pack"
+        if new_pack.is_dir():
+            shutil.rmtree(public_pack, ignore_errors=True)
+            shutil.copytree(new_pack, public_pack)
         logger.info("更新已应用（{} {}），准备重启", kind, version)
         self._restartApp()
 
