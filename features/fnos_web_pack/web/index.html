@@ -41,18 +41,12 @@
       <main class="content">
         <section class="page-panel active" data-page-panel="tasks">
           <div class="page-heading">
-            <div><span class="eyebrow">DOWNLOADS</span><h2>我的下载</h2><p id="taskSummary">正在整理任务…</p></div>
+            <div><div class="heading-line"><span class="eyebrow">DOWNLOADS</span><h2>我的下载</h2><div class="heading-stats"><span class="stat-chip purple-chip">全部 <strong id="statAll">0</strong></span><span class="stat-chip blue-chip">活动 <strong id="statActive">0</strong></span><span class="stat-chip green-chip">完成 <strong id="statCompleted">0</strong></span></div></div><p id="taskSummary">正在整理任务…</p></div>
             <div class="heading-actions">
               <button class="btn secondary" type="button" data-action="start-all">▶ 全部开始</button>
               <button class="btn secondary" type="button" data-action="pause-all">Ⅱ 全部暂停</button>
               <button class="btn orange" type="button" data-action="open-plan">◷ 计划任务</button>
             </div>
-          </div>
-
-          <div class="stat-grid">
-            <article class="stat-card purple-card"><span class="stat-icon">↓</span><div><small>全部任务</small><strong id="statAll">0</strong></div></article>
-            <article class="stat-card blue-card"><span class="stat-icon">⚡</span><div><small>活动任务</small><strong id="statActive">0</strong></div></article>
-            <article class="stat-card green-card"><span class="stat-icon">✓</span><div><small>已完成</small><strong id="statCompleted">0</strong></div></article>
           </div>
 
           <section class="card task-controls">
@@ -68,10 +62,7 @@
             <div class="control-row">
               <div class="sort-controls"><label for="taskSort">排序</label><select id="taskSort"><option value="createdAt">添加时间</option><option value="completedAt">完成时间</option><option value="name">名称</option><option value="size">大小</option><option value="queue">队列</option></select><button id="sortDirection" class="icon-btn" type="button" data-action="toggle-sort" title="切换升降序" aria-label="当前降序，点击切换">↓</button></div>
               <div class="rate-controls"><label class="switch-label"><input id="rateEnabled" type="checkbox"><span class="switch"></span><span>限速</span></label><div class="number-suffix"><input id="rateValue" type="number" min="1" max="102400" step="1" value="4096" aria-label="限速值"><span>KB/s</span></div><button class="btn tiny secondary" type="button" data-action="save-rate">应用</button></div>
-            </div>
-            <div class="selection-tools">
-              <div><button class="text-btn" type="button" data-selection="all">全选</button><button class="text-btn" type="button" data-selection="invert">反选</button><button class="text-btn" type="button" data-selection="none">取消选择</button></div>
-              <span id="visibleCount">0 个任务</span>
+              <div class="selection-tools"><div><button class="text-btn" type="button" data-selection="all">全选</button><button class="text-btn" type="button" data-selection="invert">反选</button><button class="text-btn" type="button" data-selection="none">取消选择</button></div><span id="visibleCount">0 个任务</span></div>
             </div>
           </section>
 
@@ -86,17 +77,17 @@
         <section class="page-panel" data-page-panel="new">
           <div class="draft-window card">
             <div class="draft-header"><div><span class="eyebrow">NEW DOWNLOAD</span><h2>添加任务</h2></div><div class="heading-actions"><button id="batchOpenBtn" class="btn secondary" type="button" data-action="open-batch">▦ 批量添加</button><button id="importOpenBtn" class="btn secondary" type="button" data-action="open-import">⇪ 导入文件</button></div></div>
-            <label class="field-label" for="draftUrls">下载链接</label>
-            <textarea id="draftUrls" class="url-input" rows="5" placeholder="添加多个下载链接时，请确保每行只有一个下载链接" spellcheck="false"></textarea>
-            <div id="draftParseLine" class="parse-line hidden"><span class="spinner"></span><span id="draftParseText">正在解析链接…</span></div>
-            <div class="draft-summary"><div id="draftStats"><span>成功 0</span><span>失败 0</span><span>总大小 0 B</span></div><button id="retryFailedDraftBtn" class="text-btn hidden" type="button" data-action="retry-failed-drafts">重试全部失败</button></div>
-            <div id="draftCards" class="draft-cards"></div>
-
-            <section class="download-settings">
-              <h3>下载设置</h3>
-              <div class="setting-line path-setting"><label for="draftDir">选择下载路径</label><div class="path-input"><input id="draftDir" type="text" placeholder="请选择飞牛授权目录" autocomplete="off"><button class="btn secondary" type="button" data-action="pick-folder" data-target="draftDir" data-reparse="1">位置</button></div></div>
-              <div class="setting-line thread-setting"><label for="draftThreadsRange">预分配线程数</label><output id="draftThreadsValue" for="draftThreadsRange">8</output><input id="draftThreadsRange" type="range" min="1" max="256" value="8"><input id="draftThreads" class="thread-number" type="number" min="1" max="256" value="8" aria-label="预分配线程数数值"></div>
-            </section>
+            <div class="draft-body">
+              <label class="field-label" for="draftUrls">下载链接</label>
+              <textarea id="draftUrls" class="url-input" rows="3" placeholder="添加多个下载链接时，请确保每行只有一个下载链接" spellcheck="false"></textarea>
+              <div id="draftParseLine" class="parse-line hidden"><span class="spinner"></span><span id="draftParseText">正在解析链接…</span></div>
+              <div class="draft-summary"><div id="draftStats"><span>成功 0</span><span>失败 0</span><span>总大小 0 B</span></div><button id="retryFailedDraftBtn" class="text-btn hidden" type="button" data-action="retry-failed-drafts">重试全部失败</button></div>
+              <div id="draftCards" class="draft-cards"></div>
+            </div>
+            <div class="draft-options">
+              <div class="option-item path-setting"><label for="draftDir">下载路径</label><div class="path-input"><input id="draftDir" type="text" placeholder="请选择飞牛授权目录" autocomplete="off"><button class="btn secondary" type="button" data-action="pick-folder" data-target="draftDir" data-reparse="1">位置</button></div></div>
+              <div class="option-item thread-setting"><label for="draftThreadsRange">线程</label><output id="draftThreadsValue" for="draftThreadsRange">8</output><input id="draftThreadsRange" type="range" min="1" max="256" value="8"><input id="draftThreads" class="thread-number" type="number" min="1" max="256" value="8" aria-label="预分配线程数数值"></div>
+            </div>
             <div class="draft-footer"><button id="confirmDraftBtn" class="btn primary big" type="button" data-action="confirm-draft" disabled>↓ 下载</button><button id="laterDraftBtn" class="btn secondary big" type="button" data-action="later-draft" disabled>◷ 稍后下载</button><button id="cancelDraftBtn" class="btn ghost big" type="button" data-action="cancel-draft">取消</button></div>
           </div>
         </section>
@@ -114,6 +105,10 @@
               <h3>核心更新</h3>
               <p class="update-versions-line">当前 <strong id="coreCurrent">—</strong> · 最新 <strong id="coreLatest">--</strong></p>
               <p id="coreUpdateStatus" class="update-status">点击“检测更新”获取最新版本。</p>
+              <div class="update-notes-wrap">
+                <span class="update-notes-title">更新说明</span>
+                <div id="coreUpdateNotes" class="update-notes">检测到新版本后显示更新说明。</div>
+              </div>
               <div id="coreProgressWrap" class="update-progress hidden"><div id="coreProgress" class="update-progress-bar"></div></div>
               <div class="update-actions">
                 <button id="coreCheckBtn" class="btn secondary" type="button" data-action="check-core">检测更新</button>
@@ -125,6 +120,10 @@
               <h3>程序更新</h3>
               <p class="update-versions-line">当前 <strong id="programCurrent">—</strong> · 最新 <strong id="programLatest">--</strong></p>
               <p id="programUpdateStatus" class="update-status">点击“检测更新”获取最新版本。</p>
+              <div class="update-notes-wrap">
+                <span class="update-notes-title">更新说明</span>
+                <div id="programUpdateNotes" class="update-notes">检测到新版本后显示更新说明。</div>
+              </div>
               <div id="programProgressWrap" class="update-progress hidden"><div id="programProgress" class="update-progress-bar"></div></div>
               <div class="update-actions">
                 <button id="programCheckBtn" class="btn secondary" type="button" data-action="check-program">检测更新</button>

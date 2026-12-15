@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -555,8 +556,11 @@ class M3U8TaskStep(TaskStep):
         if self.task.isLive:
             args.append("--live-real-time-merge=true")
             args.append("--live-keep-segments=false")
-            # Without pipe mux the container follows the segment format and can differ from the Name.
-            args.append("--live-pipe-mux=true")
+            # mkfifo 不可用时禁用 pipe mux，避免 N_m3u8DL-RE 启动 mkfifo 进程失败
+            if shutil.which("mkfifo"):
+                args.append("--live-pipe-mux=true")
+            else:
+                args.append("--live-pipe-mux=false")
             if m3u8Config.liveWaitTime.value > 0:
                 args.append(f"--live-wait-time={m3u8Config.liveWaitTime.value}")
             if m3u8Config.liveTakeCount.value > 0:
@@ -719,6 +723,9 @@ class M3U8TaskStep(TaskStep):
         if not execPath:
             raise TaskError("{name} 未安装，请在设置中安装", name="N_m3u8DL-RE")
 
+        # 确保工作目录存在，防止 N_m3u8DL-RE 因 cwd 不存在而启动失败
+        workDir = Path(execPath).parent
+        workDir.mkdir(parents=True, exist_ok=True)
         Path(self._tempFolder).mkdir(parents=True, exist_ok=True)
         env = self.buildProcessEnv()
 

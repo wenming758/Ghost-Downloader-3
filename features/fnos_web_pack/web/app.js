@@ -244,6 +244,7 @@ async function refreshState(silent = true) {
     renderTasks();
     if (app.page === "updates") renderUpdates();
     if (app.page === "settings") renderCategories();
+    maybePromptStartupUpdate();
     app.stateTick += 1;
     if (app.detailId && app.stateTick % 2 === 0 && !app.detailLoading && !$("editDialog").open) loadTaskDetail(app.detailId, true);
     if (app.page === "runtimes" && app.runtimes.some(item => item.installing)) loadRuntimes(true);
@@ -414,13 +415,13 @@ function taskCardHtml(task) {
   const etaSeconds = speedNow > 0 && remainingBytes > 0 ? remainingBytes / speedNow : 0;
   return `<article class="task-card card ${selected ? "selected" : ""}" data-task-card="${esc(id)}" tabindex="0" aria-label="打开任务 ${esc(task.name)} 的详情">
     <input class="task-check" type="checkbox" data-task-select="${esc(id)}" ${selected ? "checked" : ""} aria-label="选择任务">
-    <div class="task-head"><span class="file-badge">${taskIcon(task)}</span><div class="task-title-wrap"><h3 class="task-name" title="${esc(task.name)}">${esc(task.name || "未命名任务")}</h3><span class="task-pack">${esc(packName(task.packId))} · ${esc(task.packId || "base")}</span></div><span class="status-badge ${statusClass(task.status)}">${esc(statusName(task.status))}</span></div>
+    <div class="task-head"><span class="file-badge">${taskIcon(task)}</span><div class="task-title-wrap"><h3 class="task-name" title="${esc(task.name)}">${esc(task.name || "未命名任务")}</h3><span class="task-pack">${esc(packName(task.packId))}</span></div><span class="status-badge ${statusClass(task.status)}">${esc(statusName(task.status))}</span></div>
     <div class="progress-row"><div class="progress-track"><div class="progress-fill ${task.status === "completed" ? "green" : ""}" style="width:${progress}%"></div></div><span class="progress-text">${progress.toFixed(1)}%</span></div>
     <div class="task-metrics"><span>已下载 <strong>${esc(fmtBytes(task.downloaded))}</strong> / ${esc(fmtBytes(task.size))}</span>${completed ? `<span>用时 <strong>${esc(fmtDuration(durationSeconds))}</strong></span><span>平均速度 <strong>${esc(fmtSpeed(averageSpeed))}</strong></span>` : `<span class="task-speed">${esc(fmtSpeed(task.speed))}</span>${task.queuePosition ? `<span>队列 #${fmtNumber(task.queuePosition)}</span>` : ""}`}</div>
     ${completed ? "" : `<div class="task-timing"><span>已用时 <strong>${fmtClock(elapsedSeconds)}</strong></span><span>预计 <strong>${etaSeconds > 0 ? fmtClock(etaSeconds) : "--:--:--"}</strong> 完成</span></div>`}
     <p class="task-path" title="${esc(task.dir)}">目录：${esc(task.dir || "—")}</p>
     ${task.error ? `<div class="task-error">错误：${esc(task.error)}</div>` : ""}
-    <div class="task-card-footer"><span class="task-category">分类：${esc(category)} · 添加于 ${esc(fmtDate(task.createdAt))}</span><div class="task-actions"><button class="btn tiny secondary" type="button" data-task-action="${primary.action}" data-id="${esc(id)}" ${primary.disabled ? "disabled" : ""}>${primary.label}</button><button class="btn tiny danger-soft" type="button" data-task-action="delete" data-id="${esc(id)}">删除</button></div></div>
+    <div class="task-card-footer"><span class="task-category">分类：${esc(category)}</span><div class="task-actions"><button class="btn tiny secondary" type="button" data-task-action="${primary.action}" data-id="${esc(id)}" ${primary.disabled ? "disabled" : ""}>${primary.label}</button><button class="btn tiny danger-soft" type="button" data-task-action="delete" data-id="${esc(id)}">删除</button></div></div>
   </article>`;
 }
 function deletedCardHtml(item) {
@@ -1522,6 +1523,28 @@ async function resetCategories(button) {
 }
 
 const UPDATE_KIND_LABEL = { core: "核心", program: "程序" };
+const STARTUP_UPDATE_KEY = "ghost-downloader-update-prompt";
+
+function maybePromptStartupUpdate() {
+  const updates = app.state.updates || {};
+  const kinds = ["program", "core"].filter(kind => updates[kind]?.hasUpdate);
+  if (!kinds.length || app.updatePromptShown || app.confirmRequest) return;
+  const signature = kinds.map(kind => `${kind}:${updates[kind].latest}`).join("|");
+  try {
+    if (sessionStorage.getItem(STARTUP_UPDATE_KEY) === signature) return;
+    sessionStorage.setItem(STARTUP_UPDATE_KEY, signature);
+  } catch (_) { /* 隐私模式下忽略 */ }
+  app.updatePromptShown = true;
+  const detail = kinds
+    .map(kind => `${UPDATE_KIND_LABEL[kind]}更新 v${versionText(updates[kind].latest || "")}`)
+    .join("、");
+  askConfirm({
+    title: "发现新版本",
+    message: `检测到 ${detail} 可用，是否前往「检测更新」进行升级？`,
+    confirmText: "去升级",
+  }).then(({ ok }) => { if (ok) navigate("updates"); });
+}
+
 
 function updateStatusText(update) {
   const state = update.state || "idle";
@@ -1535,6 +1558,33 @@ function updateStatusText(update) {
   return messages[state] || `当前状态：${state}`;
 }
 
+function renderUpdateNotes(el, text) {
+  if (!el) return;
+  const raw = String(text || "").trim();
+  el.textContent = "";
+  el.classList.toggle("is-empty", !raw);
+  if (!raw) {
+    el.textContent = "暂无更新说明。";
+    return;
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const row = document.createElement("p");
+    const heading = trimmed.match(/^#{1,6}\s*(.+)$/);
+    if (heading) {
+      row.className = "update-notes-heading";
+      row.textContent = heading[1];
+    } else if (/^[-*•]\s+/.test(trimmed)) {
+      row.className = "update-notes-item";
+      row.textContent = trimmed.replace(/^[-*•]\s+/, "");
+    } else {
+      row.textContent = trimmed;
+    }
+    el.appendChild(row);
+  }
+}
+
 function renderUpdates() {
   const updates = app.state.updates || {};
   for (const kind of ["core", "program"]) {
@@ -1545,6 +1595,14 @@ function renderUpdates() {
     if (latestEl) latestEl.textContent = update.latest ? versionText(update.latest) : "--";
     const statusEl = $(`${kind}UpdateStatus`);
     if (statusEl) statusEl.textContent = updateStatusText(update);
+    const notesEl = $(`${kind}UpdateNotes`);
+    if (notesEl) {
+      const notes = String(update.notes || "");
+      if (notesEl.dataset.raw !== notes) {
+        notesEl.dataset.raw = notes;
+        renderUpdateNotes(notesEl, notes);
+      }
+    }
     const state = update.state || "idle";
     const active = ["checking", "downloading", "applying"].includes(state);
     const progressWrap = $(`${kind}ProgressWrap`);

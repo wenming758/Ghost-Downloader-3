@@ -337,6 +337,7 @@ def jsonValue(value):
 def authorizedRoots() -> list[Path]:
     result = []
     seen = set()
+    # 主源：飞牛注入的授权环境变量
     for variable in ("TRIM_DATA_SHARE_PATHS", "TRIM_DATA_ACCESSIBLE_PATHS"):
         for raw in os.environ.get(variable, "").split(":"):
             if not raw.strip():
@@ -349,6 +350,25 @@ def authorizedRoots() -> list[Path]:
                     result.append(path)
             except OSError:
                 continue
+    # Fallback：应用数据目录、下载目录、PKGVAR，确保 AI 调用时不会因
+    # 环境变量缺失而拒绝已授权的路径。
+    for extra in (APP_DATA_DIR, Path(os.environ.get("TRIM_PKGVAR", ""))):
+        try:
+            path = extra.resolve()
+            key = os.path.normcase(str(path))
+            if path.is_dir() and key not in seen:
+                seen.add(key)
+                result.append(path)
+        except (OSError, ValueError):
+            pass
+    try:
+        dl = Path(str(cfg.downloadFolder.value)).resolve()
+        key = os.path.normcase(str(dl))
+        if dl.is_dir() and key not in seen:
+            seen.add(key)
+            result.append(dl)
+    except (OSError, ValueError):
+        pass
     return result
 
 
@@ -548,13 +568,23 @@ class FnosWebPack(FeaturePack):
         self._runtimeStates = {}
         self._deletedTasks = None
         self._pkgLock = threading.Lock()
+        self._autoCheckTask = None
         self._pkgStates = {
             kind: {"checked": False, "latest": "", "rawLatest": "", "asset": {},
-                   "state": "idle", "progress": 0.0, "error": ""}
+                   "state": "idle", "progress": 0.0, "error": "", "notes": ""}
             for kind in self.UPDATE_KINDS
         }
 
     async def activate(self) -> None:
+        # 渠道持久化：即使当前包内的渠道常量丢失，也能沿用上次保存的渠道。
+        stored = self._readStoredChannel()
+        if stored:
+            if not self.PROGRAM_CHANNEL_MANIFEST:
+                self.PROGRAM_CHANNEL_MANIFEST = str(stored.get("manifest", ""))
+            if not self.PROGRAM_CHANNEL_BASE:
+                self.PROGRAM_CHANNEL_BASE = str(stored.get("base", ""))
+            if not self.PROGRAM_CHANNEL_PAGE:
+                self.PROGRAM_CHANNEL_PAGE = str(stored.get("page", ""))
         # FeatureService.register 注入的是 TaskService.add 和 FeatureService.parse 的绑定方法。
         self._taskService = self.addTask.__self__
         self._featureService = self.parse.__self__
@@ -572,6 +602,8 @@ class FnosWebPack(FeaturePack):
             self._handleClient, "0.0.0.0", port, limit=65536,
         )
         logger.info("飞牛原生 Web 界面已监听端口 {}", port)
+        # 启动后在后台自动检测一次更新，前端据此弹窗提示。
+        self._autoCheckTask = asyncio.create_task(self._autoCheckUpdates())
 
     def _createDraft(self):
         if self._draft is None:
@@ -662,6 +694,7 @@ class FnosWebPack(FeaturePack):
             "state": state.get("state", "idle"),
             "progress": round(float(state.get("progress", 0.0)), 1),
             "error": str(state.get("error", "")),
+            "notes": str(state.get("notes", "")),
             "hasUpdate": bool(latest) and isPackageNewer(current, latest),
             "canSelfUpdate": self._canReplaceCore(),
             "source": self._channelPage(kind, config["source"]),
@@ -679,6 +712,20 @@ class FnosWebPack(FeaturePack):
     def _setPkgState(self, kind: str, **changes) -> None:
         with self._pkgLock:
             self._pkgStates[kind].update(changes)
+
+    async def _autoCheckUpdates(self) -> None:
+        """启动后延迟在后台检测两类更新，失败不影响程序运行。"""
+        await asyncio.sleep(12)
+        for kind in ("program", "core"):
+            try:
+                with self._pkgLock:
+                    checked = bool(self._pkgStates[kind].get("checked"))
+                if not checked:
+                    self._startPkgCheck(kind)
+                    logger.info("启动自动检测更新：{}", self.UPDATE_KINDS[kind]["title"])
+            except Exception as e:
+                logger.debug("启动自动检测 {} 失败: {}", kind, repr(e))
+            await asyncio.sleep(3)
 
     def _startPkgCheck(self, kind: str) -> dict:
         if kind not in self.UPDATE_KINDS:
@@ -715,8 +762,48 @@ class FnosWebPack(FeaturePack):
         if kind == "program" and self.PROGRAM_CHANNEL_BASE and asset.get("file"):
             asset = dict(asset)
             asset["url"] = f"{self.PROGRAM_CHANNEL_BASE.rstrip('/')}/{asset['file']}"
+        notes = str(appData.get("notes") or "").strip()
+        if not notes and rawLatest:
+            tag = rawLatest if rawLatest.startswith("v") else f"v{rawLatest}"
+            try:
+                notes = await asyncio.to_thread(
+                    self._fetchReleaseNotesSync, config["repo"], tag)
+            except Exception as e:
+                logger.debug("获取 {} 更新说明失败: {}", config["title"], repr(e))
+        if kind == "core":
+            notes = self._chineseNotes(notes)
         self._setPkgState(kind, checked=True, state="idle", error="", latest=latest,
-                          rawLatest=rawLatest, asset=asset, progress=0.0)
+                          rawLatest=rawLatest, asset=asset, notes=notes, progress=0.0)
+
+    @staticmethod
+    def _chineseNotes(text: str) -> str:
+        """更新说明只保留中文内容，剔除纯英文段落。"""
+        if not text:
+            return ""
+        kept = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped and not re.search(r"[\u4e00-\u9fff]", stripped):
+                continue
+            if not stripped and (not kept or not kept[-1].strip()):
+                continue
+            kept.append(line.rstrip())
+        return "\n".join(kept).strip()
+
+    @staticmethod
+    def _fetchReleaseNotesSync(repo: str, tag: str) -> str:
+        """从 GitHub API 读取 Release 说明，供更新卡片展示；失败不影响检测。"""
+        import urllib.request
+        request = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+            headers={"User-Agent": "GhostDownloader-fnos",
+                     "Accept": "application/vnd.github+json"},
+        )
+        # 忽略系统 socks5 代理环境变量（urllib 不支持 socks5 会直接报错）。
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=8) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return str(payload.get("body") or "").strip()
 
     @staticmethod
     def _fetchManifestSync(url: str) -> dict:
@@ -726,7 +813,8 @@ class FnosWebPack(FeaturePack):
             f"{url}{separator}_t={int(time.time())}",
             headers={"Cache-Control": "no-cache", "User-Agent": "GhostDownloader-fnos"},
         )
-        with urllib.request.urlopen(request, timeout=20) as response:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=20) as response:
             return json.loads(response.read().decode("utf-8"))
 
     def _startPkgUpgrade(self, kind: str) -> bool:
@@ -831,7 +919,15 @@ class FnosWebPack(FeaturePack):
                 target.unlink(missing_ok=True)
                 raise RuntimeError("更新包校验失败，请重试")
             self._setPkgState(kind, state="applying", progress=100.0)
-            await asyncio.to_thread(self._applyPackage, target, rawLatest, kind)
+            channel = None
+            sourceUrl = str(asset.get("url") or "")
+            if kind == "program" and sourceUrl:
+                # 从本次升级使用的下载地址推导渠道，避免旧版本渠道配置为空时
+                # 升级后把本地测试版变成 GitHub 渠道。
+                base = sourceUrl.rsplit("/", 1)[0] + "/"
+                channel = {"manifest": base + "versions.json",
+                           "base": base, "page": base + "index.html"}
+            await asyncio.to_thread(self._applyPackage, target, rawLatest, kind, channel)
         except Exception as e:
             logger.warning("{}失败：{}", config["title"], e)
             self._setPkgState(kind, state="failed", error=str(e))
@@ -844,7 +940,29 @@ class FnosWebPack(FeaturePack):
                 digest.update(chunk)
         return digest.hexdigest()
 
-    def _applyPackage(self, tarPath: Path, version: str, kind: str) -> None:
+    @staticmethod
+    def _channelFile() -> Path:
+        return APP_DATA_DIR / "channel.json"
+
+    def _readStoredChannel(self) -> dict:
+        try:
+            data = json.loads(self._channelFile().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _saveChannel(self, manifest: str, base: str, page: str) -> None:
+        if not (manifest or base):
+            return
+        try:
+            self._channelFile().write_text(json.dumps(
+                {"manifest": manifest, "base": base, "page": page},
+                ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as e:
+            logger.debug("保存更新渠道失败: {}", e)
+
+    def _applyPackage(self, tarPath: Path, version: str, kind: str,
+                      channel: dict | None = None) -> None:
         import shutil
         import tarfile
         staging = EXECUTABLE_DIR.parent / "bin_new_pkg"
@@ -865,16 +983,20 @@ class FnosWebPack(FeaturePack):
             shutil.copytree(features, destination)
         pack_file = destination / "pack.py"
         if pack_file.is_file():
+            manifest = (channel or {}).get("manifest") or self.PROGRAM_CHANNEL_MANIFEST
+            base = (channel or {}).get("base") or self.PROGRAM_CHANNEL_BASE
+            page = (channel or {}).get("page") or self.PROGRAM_CHANNEL_PAGE
+            self._saveChannel(manifest, base, page)
             text = pack_file.read_text(encoding="utf-8")
             text = text.replace(
                 'PROGRAM_CHANNEL_MANIFEST = ""',
-                f'PROGRAM_CHANNEL_MANIFEST = "{self.PROGRAM_CHANNEL_MANIFEST}"')
+                f'PROGRAM_CHANNEL_MANIFEST = "{manifest}"')
             text = text.replace(
                 'PROGRAM_CHANNEL_BASE = ""',
-                f'PROGRAM_CHANNEL_BASE = "{self.PROGRAM_CHANNEL_BASE}"')
+                f'PROGRAM_CHANNEL_BASE = "{base}"')
             text = text.replace(
                 'PROGRAM_CHANNEL_PAGE = ""',
-                f'PROGRAM_CHANNEL_PAGE = "{self.PROGRAM_CHANNEL_PAGE}"')
+                f'PROGRAM_CHANNEL_PAGE = "{page}"')
             pack_file.write_text(text, encoding="utf-8")
         if kind == "core":
             (staging / "CORE_VERSION").write_text(str(version or ""), encoding="utf-8")
@@ -884,12 +1006,18 @@ class FnosWebPack(FeaturePack):
         EXECUTABLE_DIR.rename(backup)
         staging.rename(EXECUTABLE_DIR)
         # 启动脚本每次启动都会用 app/fnos_web_pack 覆盖数据目录里的 FeaturePack，
-        # 因此升级后必须同步，否则界面与升级逻辑仍是旧版本。
+        # 但在线升级只重启进程、不会重跑 main start，因此这里必须同时更新运行目录，
+        # 否则界面与升级逻辑仍是旧版本。
         new_pack = EXECUTABLE_DIR / "features" / "fnos_web_pack"
         public_pack = EXECUTABLE_DIR.parent / "fnos_web_pack"
+        runtime_pack = APP_DATA_DIR / "features" / "fnos_web_pack"
         if new_pack.is_dir():
-            shutil.rmtree(public_pack, ignore_errors=True)
-            shutil.copytree(new_pack, public_pack)
+            for target in (public_pack, runtime_pack):
+                try:
+                    shutil.rmtree(target, ignore_errors=True)
+                    shutil.copytree(new_pack, target)
+                except OSError as e:
+                    logger.warning("同步 FeaturePack 到 {} 失败：{}", target, e)
         logger.info("更新已应用（{} {}），准备重启", kind, version)
         self._restartApp()
 
