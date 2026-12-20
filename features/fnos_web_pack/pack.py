@@ -941,6 +941,22 @@ class FnosWebPack(FeaturePack):
         return digest.hexdigest()
 
     @staticmethod
+    def _fixPermissions(root: Path) -> None:
+        """解包后补回可执行权限（Windows 打的 tar 只有 0666）。"""
+        if os.name == "nt":
+            return
+        for dirPath, _dirNames, fileNames in os.walk(root):
+            try:
+                os.chmod(dirPath, 0o755)
+            except OSError:
+                continue
+            for fileName in fileNames:
+                try:
+                    os.chmod(Path(dirPath) / fileName, 0o755)
+                except OSError:
+                    continue
+
+    @staticmethod
     def _channelFile() -> Path:
         return APP_DATA_DIR / "channel.json"
 
@@ -974,6 +990,9 @@ class FnosWebPack(FeaturePack):
                 archive.extractall(staging, filter="fully_trusted")
             except TypeError:
                 archive.extractall(staging)
+        # 打包机若是 Windows，tar 会丢失 Linux 可执行位，覆盖升级后主程序会报
+        # “不存在或不可执行”，这里统一补回权限。
+        self._fixPermissions(staging)
         # 核心包来自上游，不含飞牛 Web 功能包；程序包自带，需要做渠道注入。
         features = EXECUTABLE_DIR / "features" / "fnos_web_pack"
         destination = staging / "features" / "fnos_web_pack"

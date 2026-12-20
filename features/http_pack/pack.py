@@ -7,7 +7,7 @@ from email.utils import collapse_rfc2231_value
 from mimetypes import guess_extension
 from time import time_ns
 from typing import TYPE_CHECKING
-from urllib.parse import unquote, urlparse, parse_qs
+from urllib.parse import unquote, urlparse, parse_qs, urlsplit, urlunsplit
 
 from loguru import logger
 
@@ -79,22 +79,66 @@ async def probe(options: TaskOptions) -> RemoteFile:
             return SpecialFileSize.UNKNOWN
         return length if length > 0 else SpecialFileSize.UNKNOWN
 
+    def headerDict(response) -> dict[str, str]:
+        return {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers}
+
+    def normalizeUrl(raw: str) -> str:
+        """把路径中的重复斜杠合并（部分 CDN 会对 //path 直接断开连接）。"""
+        parts = urlsplit(raw)
+        if "//" not in parts.path:
+            return ""
+        return urlunsplit(parts._replace(path=re.sub(r"/{2,}", "/", parts.path)))
+
     async def request(rangeValue: str = "") -> tuple[int, dict[str, str], str]:
-        probeHeaders = {"accept-encoding": "identity"}
-        if rangeValue:
-            probeHeaders["range"] = rangeValue
-        response = await client.get(url, headers=probeHeaders)
-        try:
-            status = response.status.as_int()
-            if status not in {200, 206, 416}:
-                response.raise_for_status()
-            return (
-                status,
-                {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers},
-                str(response.url),
-            )
-        finally:
-            response.close()
+        # 嗅探得到的视频直链经常拒绝 Range 探测、带重复斜杠，或在连接上直接断开
+        # （IncompleteMessage）。这里按由严到宽的顺序逐个尝试，保证仍能拿到真实
+        # 文件名与大小，避免整个解析失败。
+        candidates: list[tuple[str, str, dict[str, str]]] = []
+        seen: set[tuple[str, str, tuple[tuple[str, str], ...]]] = set()
+
+        def add(target: str, method: str, extra: dict[str, str]) -> None:
+            key = (target, method, tuple(sorted(extra.items())))
+            if key not in seen:
+                seen.add(key)
+                candidates.append((target, method, extra))
+
+        normalized = normalizeUrl(url)
+        add(url, "get", {"range": rangeValue} if rangeValue else {"range": "bytes=0-0"})
+        add(url, "get", {})
+        if normalized:
+            add(normalized, "get", {"range": rangeValue} if rangeValue else {"range": "bytes=0-0"})
+            add(normalized, "get", {})
+        add(url, "head", {})
+        if normalized:
+            add(normalized, "head", {})
+
+        httpError: Exception | None = None
+        for target, method, extra in candidates:
+            probeHeaders = {"accept-encoding": "identity", "connection": "close", **extra}
+            try:
+                call = client.head if method == "head" else client.get
+                response = await call(target, headers=probeHeaders)
+            except Exception as exc:
+                logger.debug("探测请求失败（{} {}）: {}", method, target, exc)
+                continue
+            try:
+                status = response.status.as_int()
+                if status not in {200, 206, 416}:
+                    response.raise_for_status()
+                    httpError = RuntimeError(f"HTTP {status}")
+                    continue
+                return status, headerDict(response), str(response.url)
+            except Exception as exc:
+                httpError = exc
+                continue
+            finally:
+                response.close()
+
+        if httpError is not None:
+            raise httpError
+
+        logger.warning("探测请求全部失败，改为按链接推断文件名: {}", url)
+        return 0, {}, url
 
     try:
         statusCode, responseHeaders, finalUrl = await request("bytes=1-1")

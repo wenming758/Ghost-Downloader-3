@@ -39,6 +39,19 @@ LIVE_RECORD_PATTERN = re.compile(
 )
 MANIFEST_SUFFIXES = {".m3u8", ".m3u", ".mpd", ".ismc"}
 IGNORED_OUTPUT_SUFFIXES = {".json", ".txt", ".log", ".tmp", ".ghd"}
+SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+
+def _mkfifoAvailable() -> bool:
+    """判断子进程能否找到 mkfifo（Windows 走命名管道，无需外部命令）。"""
+    if sys.platform == "win32":
+        return True
+    search = os.environ.get("PATH", "")
+    parts = [p for p in search.split(os.pathsep) if p]
+    for extra in SYSTEM_PATH_DIRS:
+        if extra not in parts:
+            parts.append(extra)
+    return shutil.which("mkfifo", path=os.pathsep.join(parts)) is not None
 MUX_FORMATS = {"mp4": "mp4", "m4a": "mp4", "mkv": "mkv", "mka": "mkv", "ts": "ts"}
 OUTPUT_STEM = "output"
 TIME_SUFFIX_RE = re.compile(r"\s*\[\d{2,}m\d{2}s-\d{2,}m\d{2}s\](?=(?:\(\d+\))?$)")
@@ -557,7 +570,7 @@ class M3U8TaskStep(TaskStep):
             args.append("--live-real-time-merge=true")
             args.append("--live-keep-segments=false")
             # mkfifo 不可用时禁用 pipe mux，避免 N_m3u8DL-RE 启动 mkfifo 进程失败
-            if shutil.which("mkfifo"):
+            if _mkfifoAvailable():
                 args.append("--live-pipe-mux=true")
             else:
                 args.append("--live-pipe-mux=false")
@@ -634,13 +647,19 @@ class M3U8TaskStep(TaskStep):
         # 且 mkfifo 参数未加引号，只有 StartPipeMux 读取该变量，设置会导致 ffmpeg 找不到管道而卡死
         engine = m3u8Config.decryptionEngine.value
         decryptionBinary = m3u8Config.decryptionBinaryPath.value.strip()
+        parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
         if engine != "FFmpeg" and decryptionBinary:
             # N_m3u8DL-RE 0.6.0-beta 会覆盖 --decryption-binary-path 并从 PATH 搜索可执行文件
             binaryDir = str(Path(decryptionBinary).parent)
-            currentPath = os.environ.get("PATH", "")
-            pathValue = f"{binaryDir}{os.pathsep}{currentPath}" if currentPath else binaryDir
-            return {**os.environ, "PATH": pathValue}
-        return None
+            if binaryDir not in parts:
+                parts.insert(0, binaryDir)
+        if sys.platform != "win32":
+            # 飞牛应用的启动环境常常只有精简 PATH，补齐系统目录，
+            # 否则 N_m3u8DL-RE 调用 mkfifo 会报 "No such file or directory"
+            for systemDir in SYSTEM_PATH_DIRS:
+                if systemDir not in parts:
+                    parts.append(systemDir)
+        return {**os.environ, "PATH": os.pathsep.join(parts)}
 
     def parseOutputLine(self, line: str) -> None:
         text = line.strip()
